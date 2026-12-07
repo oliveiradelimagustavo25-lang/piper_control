@@ -58,8 +58,10 @@ private:
   std::string frame_, tool_link_, held_id_, target_id_;
   std::vector<std::string> touch_links_;
   std::map<std::string, int> previous_touch_;
+  struct VisualShape {moveit_msgs::msg::CollisionObject object; uint16_t class_id;};
   moveit_msgs::msg::CollisionObject target_;
-  std::map<std::string, moveit_msgs::msg::CollisionObject> visual_objects_;
+  uint16_t target_class_id_ = 0;
+  std::map<std::string, VisualShape> visual_objects_;
   double alias_distance_;
   moveit::planning_interface::PlanningSceneInterface scene_;
   rclcpp::Client<moveit_msgs::srv::GetPlanningScene>::SharedPtr get_scene_;

@@ -20,6 +20,7 @@ class MotionController
 public:
   // canReleaseAt 的区分结果：IK 未求出与松爪空间受阻需要不同的候选策略。
   enum class ReleaseCheck { OK, IK_FAILED, BLOCKED };
+  enum class MotionResult { SUCCEEDED, NOT_EXECUTED, EXECUTION_UNCONFIRMED };
 
   struct Options
   {
@@ -56,6 +57,8 @@ public:
     bool cartesian = false);
   bool moveGripperToNamedTarget(const std::string & name);
   bool moveGripperToJoints(const std::vector<double> & joints);
+  // NOT_EXECUTED means no trajectory was submitted; an execution failure may have moved the fingers.
+  MotionResult commandGripper(const std::vector<double> & joints);
   bool openGripper();
   bool closeGripper();
 

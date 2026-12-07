@@ -58,6 +58,8 @@ def launch_setup(context):
     planner = resolve_placement(planner, argument('place_position_modes'),
                                 argument('place_positions'), argument('place_regions'))
     planner = {name: value for name, value in planner.items() if value != []}
+    if argument('grasp_candidate_first_wait'):
+        planner['grasp_candidate_first_wait'] = float(argument('grasp_candidate_first_wait'))
     for name, (value_type, _) in EXECUTION_ARGUMENTS.items():
         if argument(name):
             execution[name] = value_type(argument(name))
@@ -116,6 +118,7 @@ def generate_launch_description():
         'sort_action': 'Sorting action name',
         'objects_topic': 'Detected objects input topic',
         'observation_target': 'Observation named pose',
+        'grasp_candidate_first_wait': 'First GraspNet candidate wait in seconds',
         'place_position_modes': 'X/Y/Z relative or absolute modes',
         'place_positions': 'Class center coordinates or offsets',
         'place_regions': 'Absolute class regions [xmin,ymin,xmax,ymax,z]',

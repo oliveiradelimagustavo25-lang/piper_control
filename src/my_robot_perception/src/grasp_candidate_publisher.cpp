@@ -60,12 +60,17 @@ public:
       throw std::invalid_argument("sync_slop must be positive");
     }
     min_interval_ = declare_parameter<double>("min_interval", 5.0);
+    preferred_tilt_deg_ = declare_parameter<double>("preferred_tilt_deg", 25.0);
+    if (!std::isfinite(preferred_tilt_deg_) || preferred_tilt_deg_ <= 0 || preferred_tilt_deg_ >= 90) {
+      throw std::invalid_argument("preferred_tilt_deg must be between 0 and 90");
+    }
     conda_python_ = declare_parameter<std::string>("conda_python", "");
     predict_script_ = declare_parameter<std::string>("predict_script", "");
     weights_ = declare_parameter<std::string>("weights", "");
     work_root_ = declare_parameter<std::string>("work_root", "/tmp/graspnet_candidates");
     min_pixels_ = declare_parameter<int>("min_pixels", 50);
     keep_work_dirs_ = declare_parameter<int>("keep_work_dirs", 2);
+    if (keep_work_dirs_ < 0) {throw std::invalid_argument("keep_work_dirs must be non-negative");}
     // 每个目标保留前 K 个归属候选。top-1 常常偏心或腕部不可达，执行端需要备选。
     top_k_ = declare_parameter<int>("top_k", 5);
     if (min_interval_ < 1.0) {
@@ -276,6 +281,7 @@ private:
              << "\"collision_cloud\": \"scene\", \"collision_points_max\": 80000, "
              << "\"collision_voxel\": 0.01, \"approach_dist\": 0.05, "
              << "\"collision_thresh\": 0.01, \"width_max\": 0.07, "
+             << "\"preferred_tilt_deg\": " << preferred_tilt_deg_ << ", "
              << "\"attrib_tol_m\": 0.02}, \"items\": [";
     bool first_item = true;
     for (const auto & entry : visible) {
@@ -327,8 +333,10 @@ private:
       command << " --top-k " << top_k_;
     }
     command << " > \"" << log_path << "\" 2>&1";
-    RCLCPP_INFO(get_logger(), "inference request %llu: %d class item(s)",
-      static_cast<unsigned long long>(seq), static_cast<int>(visible.size()));
+    const builtin_interfaces::msg::Time observation_stamp = stamp;
+    RCLCPP_INFO(get_logger(), "inference request %llu: %zu class item(s), stamp=%d.%09u, manifest=%s",
+      static_cast<unsigned long long>(seq), visible.size(), observation_stamp.sec,
+      observation_stamp.nanosec, manifest_path.c_str());
     const int code = std::system(command.str().c_str());
     if (code != 0) {
       RCLCPP_WARN(get_logger(), "predict.py failed (exit %d); see %s",
@@ -373,9 +381,15 @@ private:
       candidate.score = score;
       const auto found = batch_of.find(body);
       if (found == batch_of.end()) {
+        const auto observed = std::find_if(objects.objects.begin(), objects.objects.end(),
+          [&](const auto & object) {return object.object_id == body && !object.tracking_uncertain;});
+        if (observed == objects.objects.end()) {continue;}
         GraspCandidateArray batch;
         batch.header.stamp = stamp;
+        batch.header.frame_id = target_frame_;
         batch.object_id = body;
+        batch.observed_center.header = objects.header;
+        batch.observed_center.point = observed->pose.position;
         batch.candidates.push_back(candidate);
         batch_of[body] = batches.size();
         batches.push_back(std::move(batch));
@@ -404,6 +418,7 @@ private:
 
   void prune_work_dirs()
   {
+    if (keep_work_dirs_ == 0) {return;}
     try {
       std::vector<fs::path> dirs;
       for (const auto & entry : fs::directory_iterator(fs::path(work_root_))) {
@@ -441,6 +456,7 @@ private:
 
   std::string target_frame_, conda_python_, predict_script_, weights_, work_root_;
   double min_interval_ = 5.0, sync_slop_ = 0.03;
+  double preferred_tilt_deg_ = 25.0;
   int min_pixels_ = 50, keep_work_dirs_ = 2, top_k_ = 5;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

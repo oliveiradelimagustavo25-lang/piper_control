@@ -30,15 +30,24 @@ Visualization Manager:
       Show Axes: true
       Show Names: true
     - Class: rviz_default_plugins/MarkerArray
-      Name: Object centres
+      Name: Object centres and estimated face axes
       Enabled: true
       Topic:
         Value: /perception/object_markers
     - Class: rviz_default_plugins/PoseArray
-      Name: GraspNet reference poses (+X opening, +Z approach)
-      Enabled: true
+      Name: Latest GraspNet batch (+X opening, +Z approach)
+      Enabled: false
       Topic:
         Value: /grasp/candidate_poses
+      Shape: Axes
+      Axes Length: 0.025
+      Axes Radius: 0.001
+    - Class: rviz_default_plugins/PoseArray
+      Name: Selected GraspNet reference
+      Enabled: true
+      Topic:
+        Value: /grasp/selected_reference
+        Durability Policy: Transient Local
       Shape: Axes
       Axes Length: 0.025
       Axes Radius: 0.001
@@ -51,7 +60,7 @@ Visualization Manager:
       Shape: Axes
       Axes Length: 0.038
       Axes Radius: 0.001
-    - Class: rviz_default_plugins/Pose
+    - Class: rviz_default_plugins/PoseArray
       Name: Measured TCP before closing
       Enabled: true
       Topic:

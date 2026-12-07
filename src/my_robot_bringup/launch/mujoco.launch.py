@@ -61,7 +61,7 @@ CONFIG_PATHS = {
 CONFIG_KEYS = set(EXECUTION_ARGUMENTS) | set(PERCEPTION_ARGUMENTS) | CONFIG_PATHS | {
     'headless', 'with_moveit', 'with_rviz', 'with_executor', 'with_motion', 'with_perception', 'with_camera',
     'sim_speed_factor', 'planning_pipeline', 'pick_place_action', 'sort_action', 'observation_target', 'scenes',
-    'place_position_modes', 'place_positions', 'place_regions', 'dry_run',
+    'place_position_modes', 'place_positions', 'place_regions', 'grasp_candidate_first_wait', 'dry_run',
 }
 
 
@@ -189,7 +189,7 @@ def control_layer(bringup, argument, topics):
 def motion_layer(bringup, argument, objects_topic):
     names = ('planning_pipeline', 'moveit_controllers_file', 'manipulation_config',
              'planner_config', 'perception_config', 'class_config', 'pick_place_action', 'sort_action', 'observation_target',
-             'place_position_modes', 'place_positions', 'place_regions',
+             'place_position_modes', 'place_positions', 'place_regions', 'grasp_candidate_first_wait',
              *EXECUTION_ARGUMENTS)
     arguments = {name: argument(name) for name in names}
     arguments.update(robot_description=LaunchConfiguration('_piper_control_description'), objects_topic=objects_topic)
@@ -327,6 +327,8 @@ def generate_launch_description():
         config_argument('pick_place_action', default_value='', description='Pick/place action; empty uses YAML'),
         config_argument('sort_action', default_value='', description='Sorting action; empty uses YAML'),
         config_argument('observation_target', default_value='', description='Observation pose; empty uses YAML'),
+        config_argument('grasp_candidate_first_wait', default_value='',
+                        description='First GraspNet candidate wait in seconds; empty uses planner YAML'),
         config_argument('manipulation_config', default_value=str(commander / 'config/manipulation.yaml'),
                               description='Executor and MotionController options'),
     ]

@@ -16,7 +16,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from my_robot_interface.action import MoveToNamed, PickPlace, SortObjects
-from my_robot_interface.msg import DetectedObject, DetectedObjectArray
+from my_robot_interface.msg import DetectedObject, DetectedObjectArray, GraspCandidate, GraspCandidateArray
 from std_srvs.srv import Trigger
 import yaml
 
@@ -38,12 +38,14 @@ class FakeCell(Node):
         self.lock = threading.RLock()
         self.scene, self.calls = [], []
         self.behavior = lambda goal, attempt: 'success'
+        self.filter_frame = None
         self.recoveries = 0
         self.recovery_fails = False
         self.frame_count = 0
         self.issues = []
         self.group = ReentrantCallbackGroup()
         self.publisher = self.create_publisher(DetectedObjectArray, '/verification/objects', 10)
+        self.candidates = self.create_publisher(GraspCandidateArray, '/grasp/candidates', 10)
         self.create_timer(0.03, self.publish, callback_group=self.group)
         self.named = ActionServer(self, MoveToNamed, '/manipulation/move_to_named', self.move_named,
                                   callback_group=self.group, cancel_callback=lambda _: CancelResponse.ACCEPT)
@@ -61,6 +63,8 @@ class FakeCell(Node):
             self.frame_count += 1
             msg.objects = copy.deepcopy(self.scene)
             msg.issues = list(self.issues)
+            if self.filter_frame is not None and not self.filter_frame(msg):
+                return
         self.publisher.publish(msg)
 
     def move_named(self, handle):
@@ -142,7 +146,9 @@ def stop(process):
             process.wait()
 
 
-def run_case(cell, name, scene, behavior=None, overrides=None, expected=None, cancel_when=None, colors=None, issues=None, legacy_colors=None):
+def run_case(cell, name, scene, behavior=None, overrides=None, expected=None, cancel_when=None,
+             colors=None, issues=None, legacy_colors=None, candidate_drift=None, candidate_delay=0.0,
+             filter_frame=None):
     params = dict(objects_topic='/verification/objects', observation_target='',
                   end_effector_frame='base_link', observation_settle_time=0.02,
                   idle_timeout=0.35, verification_timeout=0.25, slot_tolerance=0.01,
@@ -162,6 +168,7 @@ def run_case(cell, name, scene, behavior=None, overrides=None, expected=None, ca
     with cell.lock:
         cell.scene, cell.calls = copy.deepcopy(scene), []
         cell.behavior = behavior or (lambda goal, attempt: 'success')
+        cell.filter_frame = filter_frame
         cell.pending, cell.recoveries, cell.frame_count = None, 0, 0
         cell.issues = list(issues or [])
     with log.open('w') as output:
@@ -170,6 +177,21 @@ def run_case(cell, name, scene, behavior=None, overrides=None, expected=None, ca
                                    stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             wait(cell.client.server_is_ready, 10, process)
+            batch = None
+            if candidate_drift is not None:
+                wait(lambda: cell.candidates.get_subscription_count() > 0, 5, process)
+                batch = GraspCandidateArray(object_id=scene[0].object_id)
+                batch.header.stamp = cell.get_clock().now().to_msg()
+                batch.observed_center.header = copy.deepcopy(batch.header)
+                batch.observed_center.header.frame_id = 'base_link'
+                batch.observed_center.point = copy.deepcopy(scene[0].pose.position)
+                batch.observed_center.point.x -= candidate_drift
+                candidate = GraspCandidate(object_id=batch.object_id)
+                candidate.tcp_pose.header = batch.observed_center.header
+                candidate.tcp_pose.pose = scene[0].pose
+                batch.candidates = [candidate]
+                if not candidate_delay:
+                    cell.candidates.publish(batch)
             goal = SortObjects.Goal()
             goal.class_order = colors or []
             if legacy_colors is not None:
@@ -179,6 +201,11 @@ def run_case(cell, name, scene, behavior=None, overrides=None, expected=None, ca
             handle = sent.result()
             assert handle.accepted, name
             result = handle.get_result_async()
+            if candidate_delay:
+                time.sleep(candidate_delay)
+                assert not cell.calls, 'Planner dispatched before the first-candidate wait'
+                if batch is not None:
+                    cell.candidates.publish(batch)
             if cancel_when:
                 wait(lambda: cancel_when(cell), 12, process)
                 canceled = handle.cancel_goal_async()
@@ -216,6 +243,19 @@ def main():
         red = obj('red_1', 1, 0.32, -0.12)
         green = obj('green_1', 2, 0.32, 0.04)
         blue = obj('blue_1', 3, 0.32, 0.12)
+        for drift, accepted in ((0.005, True), (0.035, False)):
+            calls, _ = run_case(cell, f'candidate_drift_{drift}', [red], expected=True, candidate_drift=drift)
+            assert len(calls) == 1 and bool(calls[0].grasp_candidates) == accepted
+        first_wait = {'grasp_candidate_first_wait': 0.6}
+        calls, _ = run_case(cell, 'first_candidate_arrives', [red], overrides=first_wait,
+                            candidate_drift=0.005, candidate_delay=0.25, expected=True)
+        assert len(calls) == 1 and calls[0].grasp_candidates
+        calls, _ = run_case(cell, 'first_candidate_timeout', [red, green], overrides=first_wait,
+                            candidate_delay=0.25, expected=True)
+        assert len(calls) == 2 and not any(call.grasp_candidates for call in calls)
+        calls, _ = run_case(cell, 'first_candidate_ready_other_object', [green, red], overrides=first_wait,
+                            candidate_drift=0.005, expected=True)
+        assert [call.object_id for call in calls] == ['green_1', 'red_1'] and calls[0].grasp_candidates
         calls, _ = run_case(cell, 'multi', [red, obj('red_2', 1, 0.32, -0.04), green, blue], expected=True)
         assert len(calls) == 4 and [g.object_id for g in calls[:2]] == ['red_2', 'red_1']
         assert calls[0].place_pose.pose.position != calls[1].place_pose.pose.position
@@ -411,6 +451,54 @@ def main():
         assert len(calls)==2 and calls[0].place_pose.pose==calls[1].place_pose.pose
         calls,_=run_case(cell,'relative_changed_id',[red],lambda g,n:'success_new_id',overrides=relative,expected=True)
         assert len(calls)==1
+
+        def off_target_new_id(goal, attempt):
+            if goal.object_id != 'red_1':
+                return 'success'
+            cell.move_object(goal)
+            released = next(o for o in cell.scene if o.object_id == 'red_1')
+            released.object_id = 'red_rediscovered'
+            released.pose.position.x -= 0.02
+            return 'empty'  # Released at the injected position, not at the nominal target.
+
+        for name, rules in [('relative', relative), ('slot', {})]:
+            calls, outcome = run_case(cell, f'{name}_unverified_alias',
+                [red, obj('red_2', 1, 0.37, 0.12), green], off_target_new_id,
+                overrides={**rules, 'shortage_timeout': 0.8}, expected=False)
+            assert [g.object_id for g in calls] == ['red_1', 'red_2', 'green_1']
+            assert 'verified/completed=2' in outcome.message and 'unresolved_placements=1' in outcome.message
+
+        for name, rules in [('relative', relative), ('slot', {})]:
+            outlier_frame = None
+
+            def arm_outlier(goal, attempt):
+                nonlocal outlier_frame
+                if goal.object_id == 'green_1':
+                    outlier_frame = cell.frame_count + 5  # after red was verified and green released
+                return 'success'
+
+            def inject_one_outlier(msg):
+                if outlier_frame is None:
+                    return True
+                if cell.frame_count == outlier_frame:
+                    next(o for o in msg.objects if o.object_id == 'red_1').pose.position.x -= 0.025
+                # Ensure the planner has time to consume this single frame, not multiple copies.
+                return not outlier_frame < cell.frame_count <= outlier_frame + 6
+
+            calls, _ = run_case(cell, f'{name}_verified_single_outlier', [red, green], arm_outlier,
+                overrides=rules, expected=True, filter_frame=inject_one_outlier)
+            assert [g.object_id for g in calls] == ['red_1', 'green_1']
+
+            def move_verified_object(goal, attempt):
+                if goal.object_id == 'green_1':
+                    next(o for o in cell.scene if o.object_id == 'red_1').pose.position.x -= 0.025
+                return 'success'
+
+            calls, _ = run_case(cell, f'{name}_verified_actually_moved', [red, green], move_verified_object,
+                overrides=rules, expected=True)
+            assert [g.object_id for g in calls] == ['red_1', 'green_1', 'red_1']
+            assert calls[0].place_pose.pose == calls[2].place_pose.pose
+
         calls,_=run_case(cell,'relative_multi',[red,obj('red_2',1,0.32,-0.04),green],overrides=relative,expected=True)
         assert len(calls)==3 and len({(g.place_pose.pose.position.x,g.place_pose.pose.position.y) for g in calls})==3
         zero={**relative,**{'place_positions.'+str(c):[0.0,0.0,0.0] for c in [1,2,3]}}

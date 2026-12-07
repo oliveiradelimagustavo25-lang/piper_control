@@ -92,11 +92,15 @@ def run_mode(items, mode, args, out_dir):
         'width_max': args.width_max, 'attrib_tol_m': args.attrib_tol,
     }
     manifest_dir = out_dir / mode
+    return run_manifest({'params': params, 'items': items}, args, manifest_dir)
+
+
+def run_manifest(data, args, manifest_dir):
     manifest_dir.mkdir(parents=True, exist_ok=True)
     manifest = manifest_dir / 'manifest.json'
-    manifest.write_text(json.dumps({'params': params, 'items': items}, indent=1))
+    manifest.write_text(json.dumps(data, indent=1))
     results_path = manifest_dir / 'results.json'
-    print(f'[{mode}] {len(items)} items -> {results_path}', flush=True)
+    print(f'[{manifest_dir.name}] {len(data["items"])} items -> {results_path}', flush=True)
     env = dict(os.environ, MPLCONFIGDIR=str(manifest_dir / '.mplcache'))
     env.setdefault('MPLBACKEND', 'Agg')
     python = [args.python] if args.python else ['conda', 'run', '--no-capture-output', '-n', 'graspnet', 'python']
@@ -107,9 +111,58 @@ def run_mode(items, mode, args, out_dir):
                               cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                               env=env, timeout=args.timeout)
     if proc.returncode or not results_path.is_file():
-        sys.exit(f'{mode}: predict.py failed (exit {proc.returncode}), '
+        sys.exit(f'{manifest_dir.name}: predict.py failed (exit {proc.returncode}), '
                  f'see {manifest_dir}/predict.log')
     return json.loads(results_path.read_text())
+
+
+def compare_reference(first, second):
+    def axis(entry, vector):
+        vector = np.asarray(vector)
+        xyz = np.asarray(entry['quaternion'][:3])
+        w = entry['quaternion'][3]
+        return vector + 2 * np.cross(xyz, np.cross(xyz, vector) + w * vector)
+
+    approach = np.dot(axis(first, [0, 0, 1]), axis(second, [0, 0, 1]))
+    opening = np.dot(axis(first, [1, 0, 0]), axis(second, [1, 0, 0]))
+    position = np.asarray(first['position']) - np.asarray(second['position'])
+    return dict(position_mm=round(float(1000 * np.linalg.norm(position)), 3),
+                approach_deg=round(float(np.degrees(np.arccos(np.clip(approach, -1, 1)))), 3),
+                opening_deg=round(float(np.degrees(np.arccos(np.clip(abs(opening), 0, 1)))), 3))
+
+
+def replay(manifest, seeds, args, out_dir):
+    data = json.loads(manifest.read_text())
+    original_seed = data['params']['seed']
+    seeds = seeds or [original_seed, original_seed, original_seed + 1]
+    targets = {(index, target['body']) for index, item in enumerate(data['items'])
+               for target in item['targets']}
+    reference = {}
+    rounds = []
+    for index, seed in enumerate(seeds):
+        run = {'params': {**data['params'], 'seed': seed}, 'items': data['items']}
+        result = run_manifest(run, args, out_dir / f'replay_{index + 1:02d}')
+        # 比较每个实例的首选原始候选。取报告 rank 顺序，不做执行器筛选。
+        current = {}
+        for item_index, item in enumerate(result['results']):
+            proposals = item.get('online_proposals', item.get('stages', {}).get('after_nms', {}).get('proposals', []))
+            for entry in proposals:
+                current.setdefault((item_index, entry['body']), entry)
+        if index == 0:
+            reference = current
+        rows = []
+        for key in sorted(targets):
+            first, second = reference.get(key), current.get(key)
+            row = dict(item_index=key[0], object_id=key[1],
+                       baseline_available=first is not None, available=second is not None)
+            if first is not None and second is not None:
+                row.update(compare_reference(first, second))
+            rows.append(row)
+        rounds.append(dict(seed=seed, objects=rows))
+    report = out_dir / 'replay.yaml'
+    report.write_text(yaml.safe_dump(dict(manifest=str(manifest), baseline_round=1, rounds=rounds),
+                                     sort_keys=False))
+    print(f'GraspNet fixed-frame comparisons -> {report}', flush=True)
 
 
 def aggregate(results, mode):
@@ -182,6 +235,9 @@ def main():
     parser.add_argument('--out', type=Path, default=None)
     parser.add_argument('--limit', type=int, default=0, help='限制快照数（冒烟用）')
     parser.add_argument('--seed', type=int, default=20261117)
+    parser.add_argument('--replay-manifest', type=Path, help='回放在线采集的一份 manifest.json')
+    parser.add_argument('--replay-seeds', nargs='+', type=int,
+                        help='回放种子序列，默认原种子两次再换种子一次')
     parser.add_argument('--n-points', type=int, default=20000)
     parser.add_argument('--voxel-m', type=float, default=0.001)
     parser.add_argument('--collision-cloud', default='scene', choices=['scene', 'masked'])
@@ -204,6 +260,13 @@ def main():
         parser.error('Weights missing: see tools/graspnet/models/README.md or pass --weights')
     if not args.python and not shutil.which('conda'):
         parser.error('Set --python /path/to/graspnet/python or provide conda on PATH')
+    stamp = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+    out_dir = (args.out or (ROOT / 'log/graspnet' / stamp)).resolve()
+    if args.replay_manifest:
+        if not args.replay_manifest.is_file() or any(seed < 0 for seed in args.replay_seeds or []):
+            parser.error('Replay requires an existing manifest and non-negative seeds')
+        replay(args.replay_manifest.resolve(), args.replay_seeds, args, out_dir)
+        return
     args.roots = [p.resolve() for p in args.roots]
     if any(not p.is_dir() for p in args.roots):
         parser.error('Snapshot root missing; provide --roots pointing to collected scenarios')
@@ -221,8 +284,6 @@ def main():
         items = [i for group in kept for i in group]
     if not items:
         sys.exit('no snapshots discovered')
-    stamp = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
-    out_dir = (args.out or (ROOT / 'log/graspnet' / stamp)).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f'{len(items)} items（另跳过 {skipped} 个无可见目标的快照-类别组合）-> {out_dir}', flush=True)
 

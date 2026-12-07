@@ -4,6 +4,7 @@
 #include <cmath>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -47,16 +48,20 @@ class TaskPlanner : public rclcpp::Node
   enum class Shortage {NONE, OCCUPIED, REJECTED};
   // 区域规则编译成绝对候选列表；点规则（绝对或相对）按物体冻结目标并保留尺寸预留。
   enum class RuleKind {SLOT, POINT};
-  struct RuleTarget {Class class_id; tf2::Vector3 goal, extent; RuleState state = RuleState::READY;};
+  struct RuleTarget {
+    Class class_id;
+    tf2::Vector3 goal, extent;
+    RuleState state = RuleState::READY;
+    std::string placed_id{};
+  };
   struct Attempt {int count = 0; rclcpp::Time retry_after{0, 0, RCL_ROS_TIME};};
   // 候选因预检失败被拒；按候选记录次数与最近原因，条件变化后可有限次重评。
   struct CandidateFailure {int attempts = 0; uint8_t reason = 0; int reevaluations = 0;};
-  struct Verification {Object source; tf2::Vector3 target; Slot slot;};
+  struct Verification {Object source; tf2::Vector3 target; Slot slot; std::set<std::string> peers;};
   struct PlacementCheck {const Object * destination = nullptr; bool at_source = false, reliable = false;};
   struct Reservation {tf2::Vector3 goal, extent;};
   // 每个物体只保留最新一批候选（内部已按 score 降序）：旧批次被覆盖丢弃，不做历史回查。
   // center 是候选到达时该物体的观测中心，用于判断物体是否已被移动。
-  struct CachedCandidates {Candidates msg; rclcpp::Time received; tf2::Vector3 center; bool has_center = false;};
 
 public:
   TaskPlanner() : Node("task_planner"), tf_buffer_(get_clock()), tf_listener_(tf_buffer_)
@@ -101,6 +106,7 @@ public:
     // 候选过期或缺席即等于传统链路，降级由数据的缺席产生。
     candidate_max_age_ = declare_parameter<double>("grasp_candidate_max_age", 20.0);
     candidate_max_drift_ = declare_parameter<double>("grasp_candidate_max_drift", 0.02);
+    candidate_first_wait_ = declare_parameter<double>("grasp_candidate_first_wait", 0.0);
     timeout_ = declare_parameter<double>("observation_timeout", 5.0);
     action_timeout_ = declare_parameter<double>("action_timeout", 180.0);
     recovery_timeout_ = declare_parameter<double>("recovery_timeout", 90.0);
@@ -204,6 +210,9 @@ public:
     if (!std::isfinite(candidate_max_drift_) || candidate_max_drift_ < 0) {
       throw std::invalid_argument("grasp_candidate_max_drift must be non-negative");
     }
+    if (!std::isfinite(candidate_first_wait_) || candidate_first_wait_ < 0) {
+      throw std::invalid_argument("grasp_candidate_first_wait must be non-negative");
+    }
     for (const double value : {idle_timeout_, cooldown_, settle_time_, slot_clearance_}) {
       if (!std::isfinite(value) || value < 0) {throw std::invalid_argument("Invalid wait/clearance");}
     }
@@ -218,23 +227,13 @@ public:
       declare_parameter<std::string>("grasp_candidates_topic", "/grasp/candidates"), 10,
       [this](Candidates::ConstSharedPtr batch) {
         if (batch->object_id.empty() || batch->candidates.empty()) {return;}
-        auto & entry = candidates_[batch->object_id];
-        if (entry.received.nanoseconds() != 0 &&
-          rclcpp::Time(batch->header.stamp) < rclcpp::Time(entry.msg.header.stamp))
-        {// 乱序到达的旧批次不得覆盖较新的那一批。
+        const auto entry = candidates_.find(batch->object_id);
+        if (entry != candidates_.end() &&
+          rclcpp::Time(batch->header.stamp) < rclcpp::Time(entry->second->header.stamp))
+        {
           return;
         }
-        entry.msg = *batch;
-        entry.received = now();
-        // 记下候选到达时该物体的观测中心：派发时用它判断物体是否已被移动。
-        entry.has_center = false;
-        if (observations_) {
-          for (const auto & object : observations_->objects) {
-            if (object.object_id == batch->object_id) {
-              entry.center = position(object); entry.has_center = true; break;
-            }
-          }
-        }
+        candidates_[batch->object_id] = batch;
       });
     pick_client_ = rclcpp_action::create_client<Pick>(this,
       declare_parameter<std::string>("pick_place_action", "/manipulation/pick_place"));
@@ -268,6 +267,8 @@ public:
         shortage_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
         rule_targets_.clear();
         completed_ = 0;
+        candidate_wait_started_.reset();
+        candidate_wait_done_ = candidate_first_wait_ == 0.0;
         verifying_ = idle_ = cancel_sent_ = false;
         last_failed_.clear();
         restartObservation();
@@ -457,9 +458,11 @@ private:
     if (pointRule(slot.first)) {
       auto target = rule_targets_.at(source.object_id);
       target->state = RuleState::PLACED;
-      if (!observed_id.empty()) {rule_targets_[observed_id] = target;}
+      target->placed_id = observed_id.empty() ? source.object_id : observed_id;
+      rule_targets_[target->placed_id] = target;
     } else {
-      occupied_[slot] = observed_id;
+      // motion 核验没有目标位视觉 ID，仍可用源实例标记已完成的占位。
+      occupied_[slot] = observed_id.empty() ? source.object_id : observed_id;
       occupied_extent_[slot] = extent(source);
     }
   }
@@ -488,12 +491,17 @@ private:
   {
     if (!hasPlacement(o.class_id)) {return false;}
     if (pointRule(o.class_id)) {
+      const auto target = rule_targets_.find(o.object_id);
+      if (target != rule_targets_.end() && target->second->state == RuleState::PLACED) {return true;}
       if (near(position(o), ruleGoal(o))) {return true;}
       return std::any_of(rule_targets_.begin(), rule_targets_.end(), [&](const auto & entry) {
-        const auto & target = *entry.second;
-        return target.class_id == o.class_id && target.state == RuleState::PLACED && near(position(o), target.goal);
+        const auto & placed = *entry.second;
+        return placed.class_id == o.class_id && placed.state == RuleState::PLACED && near(position(o), placed.goal);
       });
     }
+    if (std::any_of(occupied_.begin(), occupied_.end(), [&](const auto & entry) {
+      return entry.first.first == o.class_id && entry.second == o.object_id;
+    })) {return true;}
     return std::any_of(slots_.at(o.class_id).begin(), slots_.at(o.class_id).end(), [&](const auto & slot) {
       return near(position(o), slot);
     });
@@ -557,6 +565,10 @@ private:
       result->message += " [candidate " + std::string(precheckName(entry.first)) + ":" +
         std::to_string(entry.second) + "]";
     }
+    if (!pending_verifications_.empty()) {
+      result->message += ", unresolved_placements=" + std::to_string(pending_verifications_.size());
+      for (const auto & entry : pending_verifications_) {result->message += " [placement:" + entry.first + "]";}
+    }
     result->message += ", skipped_targets=" + std::to_string(skipped_.size());
     for (const auto & entry : skipped_) {result->message += " [" + entry.first + ":" + entry.second + "]";}
     if (observations_) {
@@ -576,6 +588,7 @@ private:
     phase_ = Phase::WAITING;
     needs_observation_ = !observation_target_.empty();
     observations_.reset();
+    previous_positions_.clear();
     observations_after_ = now() + rclcpp::Duration::from_seconds(settle_time_);
     idle_ = cancel_sent_ = false;
     next_try_ = Clock::now();
@@ -757,21 +770,35 @@ private:
     if (retry >= 0) {return retry;}
     return -1;
   }
-  void updateOccupancy(const std::vector<Object> & objects)
+  void updateOccupancy(const std::vector<Object> & objects, bool fresh_frame)
   {
-    // 相对规则：目标随物体冻结，按目标位维护状态与跨 ID 关联。
+    if (!fresh_frame) {return;}
+    // 观测必须连续两帧可靠越界。漏检、歧义或单帧噪声不视为移走。
+    const auto reliable = [&](const Object & o) {return !o.tracking_uncertain && !classIssue(o.class_id);};
+    const auto moved = [&](const Object & o, const tf2::Vector3 & goal) {
+      const auto prev = previous_positions_.find(o.object_id);
+      return reliable(o) && prev != previous_positions_.end() &&
+        !near(prev->second, goal) && !near(position(o), goal);
+    };
     for (const auto & o : objects) {
-      if (o.tracking_uncertain || !hasPlacement(o.class_id) || !pointRule(o.class_id)) {continue;}
+      if (!reliable(o) || !hasPlacement(o.class_id) || !pointRule(o.class_id)) {continue;}
       const auto known = rule_targets_.find(o.object_id);
       if (known != rule_targets_.end() && known->second->state == RuleState::PLACED &&
-        !near(position(o), known->second->goal)) {known->second->state = RuleState::READY;}
-      // 视觉 ID 变化时，把已核验目标位的新 ID 关联到同一条规则记录。
+        known->second->placed_id == o.object_id && moved(o, known->second->goal))
+      {known->second->state = RuleState::READY;}
+      // 旧锚点没有可靠观测、且目标位只看到一个同类实例时才转移锚点。
       for (const auto & entry : rule_targets_) {
-        if (entry.second->state == RuleState::PLACED && entry.second->class_id == o.class_id &&
-          near(position(o), entry.second->goal)) {
-          rule_targets_[o.object_id] = entry.second;
-          break;
-        }
+        auto & target = *entry.second;
+        if (target.state != RuleState::PLACED || target.class_id != o.class_id ||
+          target.placed_id == o.object_id || !near(position(o), target.goal)) {continue;}
+        if (std::any_of(objects.begin(), objects.end(), [&](const auto & other) {
+          return other.object_id == target.placed_id;
+        }) || std::count_if(objects.begin(), objects.end(), [&](const auto & other) {
+          return other.class_id == o.class_id && near(position(other), target.goal);
+        }) != 1) {continue;}
+        rule_targets_[o.object_id] = entry.second;
+        target.placed_id = o.object_id;
+        break;
       }
     }
     // 槽位/绝对规则：只有已关联物体明确移开才释放缓存；漏检/离开视野不等于槽位已空。
@@ -780,15 +807,16 @@ private:
       const auto & goal = slots_.at(slot.first)[slot.second];
       bool free = false;
       if (it->second.empty()) {
-        // 空 ID 条目是“已松爪但尚未核验”的预留。预留只能由核验成功或关联物体移开清除，
-        // 而核验失败时两者都不发生——若一直保留就会永久锁死只有一个槽位的类别。
-        // 因此改用观测事实判定：只有同类物体确实落在该槽位附近才继续占用。
-        free = !std::any_of(objects.begin(), objects.end(), [&](const auto & o) {
-          return !o.tracking_uncertain && o.class_id == slot.first && near(position(o), goal);
-        });
+        // 核验进行中或待定时，即使漏检也不能分配此槽位。
+        free = !(verifying_ && active_slot_ == slot) &&
+          std::none_of(pending_verifications_.begin(), pending_verifications_.end(), [&](const auto & entry) {
+            return entry.second.slot == slot;
+          }) && std::none_of(objects.begin(), objects.end(), [&](const auto & o) {
+            return o.class_id == slot.first && near(position(o), goal);
+          });
       } else {
         free = std::any_of(objects.begin(), objects.end(), [&](const auto & o) {
-          return !o.tracking_uncertain && o.object_id == it->second && !near(position(o), goal);
+          return o.object_id == it->second && moved(o, goal);
         });
       }
       if (free) {
@@ -797,23 +825,30 @@ private:
       } else {++it;}
     }
     for (const auto & o : objects) {
-      if (o.tracking_uncertain || !hasPlacement(o.class_id) || pointRule(o.class_id)) {continue;}
+      if (!reliable(o) || !hasPlacement(o.class_id) || pointRule(o.class_id)) {continue;}
       for (size_t i = 0; i < slots_.at(o.class_id).size(); ++i) {
+        const Slot slot{o.class_id, i};
         if (near(position(o), slots_.at(o.class_id)[i])) {
-          occupied_[{o.class_id, i}] = o.object_id;
-          occupied_extent_[{o.class_id, i}] = extent(o);
+          const auto record = occupied_.find(slot);
+          if (record != occupied_.end() && record->second.empty()) {continue;}
+          occupied_[slot] = o.object_id;
+          occupied_extent_[slot] = extent(o);
           if (!verifying_ || o.object_id != active_object_.object_id) {attempts_.erase(o.object_id);}
         }
       }
     }
+    previous_positions_.clear();
+    for (const auto & o : objects) {
+      if (reliable(o)) {previous_positions_.emplace(o.object_id, position(o));}
+    }
   }
   PlacementCheck checkPlacement(const Object & source, const tf2::Vector3 & target,
-    const std::vector<Object> & objects) const
+    const std::set<std::string> & peers, const std::vector<Object> & objects) const
   {
     PlacementCheck result;
     if (classIssue(source.class_id)) {return result;}
     for (const auto & o : objects) {
-      if (o.class_id != source.class_id || o.tracking_uncertain) {continue;}
+      if (o.class_id != source.class_id || o.tracking_uncertain || peers.count(o.object_id)) {continue;}
       if (near(position(o), target)) {result.destination = &o;}
       if (!sorted(o) && near(position(o), position(source))) {result.at_source = true;}
       if (o.object_id == source.object_id &&
@@ -827,25 +862,26 @@ private:
   {
     for (auto it = pending_verifications_.begin(); it != pending_verifications_.end();) {
       const auto & pending = it->second;
-      const auto check = checkPlacement(pending.source, pending.target, objects);
+      const auto check = checkPlacement(pending.source, pending.target, pending.peers, objects);
       if (check.destination && !check.at_source) {
         confirmPlacement(pending.source, pending.slot, check.destination->object_id);
-      } else if (!check.at_source && !check.reliable) {++it; continue;}
-      else if (check.at_source) {releaseReservation(it->first, pending.slot);}
+      } else if (!check.reliable) {++it; continue;}
+      else if (check.at_source && !check.destination) {releaseReservation(it->first, pending.slot);}
       it = pending_verifications_.erase(it);
     }
   }
   bool verify(const std::vector<Object> & objects)
   {
     if (!verifying_) {return false;}
-    const auto check = checkPlacement(active_object_, active_destination_, objects);
+    const auto check = checkPlacement(active_object_, active_destination_, active_peers_, objects);
     if (check.destination && !check.at_source) {
       confirmPlacement(active_object_, active_slot_, check.destination->object_id);
       verifying_ = false;
     } else if ((now() - verification_since_).seconds() >= verify_timeout_) {
       verifying_ = false;
-      if (!check.at_source && !check.reliable) {
-        pending_verifications_[active_object_.object_id] = {active_object_, active_destination_, active_slot_};
+      if (!check.reliable) {
+        pending_verifications_[active_object_.object_id] =
+          {active_object_, active_destination_, active_slot_, active_peers_};
         restartObservation();
         waiting("Placement observation uncertain; retaining reservation and observing again");
         return true;
@@ -879,21 +915,36 @@ private:
   }
   // 新鲜候选批：时戳在阈值内、坐标系有效且物体自候选到达后未被移动，否则当作无候选。
   // 物体位移判据取代了单纯的时戳代理：物体被推开后就不再抓它的旧位置。
-  // 不做模型健康检查、不重试推理：降级是数据的缺席，不是代码的分支。
-  const Candidates * freshCandidates(const Object & object)
+  const Candidates * freshCandidates(const Object & object, std::string & reason)
   {
     const auto it = candidates_.find(object.object_id);
-    if (it == candidates_.end()) {return nullptr;}
-    const auto & entry = it->second;
-    if (entry.msg.candidates.empty() ||
-      entry.msg.candidates.front().tcp_pose.header.frame_id.empty()) {return nullptr;}
-    const double age = (now() - rclcpp::Time(entry.msg.header.stamp)).seconds();
-    // 时钟回跳或候选盖在未来时戳上：age 为负不可信，不当作新鲜。
-    if (!std::isfinite(age) || age < 0.0 || age > candidate_max_age_) {return nullptr;}
-    if (entry.has_center && (position(object) - entry.center).length() > candidate_max_drift_) {
+    if (it == candidates_.end()) {reason = "no batch"; return nullptr;}
+    const auto & batch = *it->second;
+    const double age = (now() - rclcpp::Time(batch.header.stamp)).seconds();
+    if (!std::isfinite(age) || age < 0.0 || age > candidate_max_age_) {
+      reason = "stale or future batch";
       return nullptr;
     }
-    return &entry.msg;
+    const auto & source = batch.observed_center;
+    if (source.header.frame_id.empty()) {reason = "missing inference observation"; return nullptr;}
+    auto observed = source;
+    try {
+      if (source.header.frame_id != frame_) {
+        const auto transform = tf_buffer_.lookupTransform(frame_, source.header.frame_id,
+          rclcpp::Time(source.header.stamp));
+        tf2::doTransform(source, observed, transform);
+      }
+    } catch (const tf2::TransformException &) {
+      reason = "inference observation TF unavailable";
+      return nullptr;
+    }
+    const auto & p = observed.point;
+    const double drift = (position(object) - tf2::Vector3(p.x, p.y, p.z)).length();
+    if (!std::isfinite(drift) || drift > candidate_max_drift_) {
+      reason = "inference observation drift " + std::to_string(drift * 1000.0) + " mm";
+      return nullptr;
+    }
+    return &batch;
   }
   void dispatch(const Object & object, size_t slot)
   {
@@ -905,6 +956,7 @@ private:
     goal.object_pose.header = observations_->header;
     goal.object_pose.header.frame_id = frame_;
     goal.object_pose.pose = object.pose;
+    goal.face_yaw_valid = object.face_yaw_valid;
     goal.object_dimensions = object.dimensions;
     goal.place_pose.header.frame_id = frame_;
     if (pointRule(object.class_id)) {
@@ -921,7 +973,8 @@ private:
     goal.place_pose.pose.position.x = p.x(); goal.place_pose.pose.position.y = p.y();
     goal.place_pose.pose.position.z = p.z(); goal.place_pose.pose.orientation = object.pose.orientation;
     // 候选只做查表透传：planner 不解释姿态、不排序，也不向模型提问。
-    const auto * batch = freshCandidates(object);
+    std::string fallback_reason;
+    const auto * batch = freshCandidates(object, fallback_reason);
     if (batch) {
       goal.grasp_candidates = batch->candidates;
     }
@@ -935,8 +988,8 @@ private:
         object.object_id.c_str(), batch->candidates.size(), pose.x, pose.y, pose.z,
         batch->candidates.front().tcp_pose.header.frame_id.c_str(), batch->candidates.front().width, (now() - rclcpp::Time(batch->header.stamp)).seconds());
     } else {
-      RCLCPP_INFO(get_logger(), "No fresh grasp candidate for %s; using traditional descent",
-        object.object_id.c_str());
+      RCLCPP_INFO(get_logger(), "No fresh grasp candidate for %s (%s); using traditional descent",
+        object.object_id.c_str(), fallback_reason.c_str());
     }
     phase_ = Phase::SENDING;
     idle_ = cancel_sent_ = false;
@@ -952,6 +1005,8 @@ private:
       } else {
         active_pick_ = handle; phase_ = Phase::EXECUTING;
         ++attempts_[active_object_.object_id].count;
+        RCLCPP_INFO(get_logger(), "Pick action %s accepted for %s",
+          rclcpp_action::to_string(handle->get_goal_id()).c_str(), active_object_.object_id.c_str());
       }
     };
     options.result_callback = [this, task](const PickHandle::WrappedResult & result) {
@@ -962,6 +1017,9 @@ private:
       }
       if (!result.result) {startRecovery(false); return;}
       const auto & r = *result.result;
+      RCLCPP_INFO(get_logger(), "Pick action %s result for %s: source=%s released=%d precheck=%u",
+        rclcpp_action::to_string(result.goal_id).c_str(), active_object_.object_id.c_str(),
+        r.grasp_source_used.c_str(), r.released, static_cast<unsigned>(r.precheck_failure));
       if (r.holding) {startRecovery(true); return;}
       if (r.precheck_failure == Pick::Result::PRECHECK_PRECONDITION) {
         // 观测、尺寸、朝向等前提错误：不消耗抓取尝试，也不判候选不可用；有限次后跳过该物体。
@@ -1030,7 +1088,8 @@ private:
       if (stamp.nanoseconds() != 0 && ((now() - stamp).seconds() < -0.1 || (now() - stamp).seconds() > max_age_)) {
         waiting("Waiting for current observation timestamps"); return;
       }
-      if (processed_sequence_ == sequence_) {return;}
+      const bool fresh_frame = processed_sequence_ != sequence_;
+      if (!fresh_frame && (!candidate_wait_started_ || candidate_wait_done_)) {return;}
       processed_sequence_ = sequence_;
       const auto objects = objectsInBase();
       // 有意义的环境变化（物体位置量化到 1 cm）允许有限次重评被拒候选。
@@ -1044,7 +1103,7 @@ private:
       scene_signature_ = signature;
       shortage_ = Shortage::NONE;
       verifyPending(objects);
-      updateOccupancy(objects);
+      updateOccupancy(objects, fresh_frame);
       if (verification_since_.nanoseconds() == 0 && verifying_) {verification_since_ = now();}
       if (verify(objects) || !task_) {return;}
       if (max_objects_ > 0 && completed_ >= static_cast<uint32_t>(max_objects_)) {
@@ -1058,8 +1117,13 @@ private:
         if (!classes_.count(o.class_id)) {skip(o, "undefined class"); continue;}
         if (std::find(order_.begin(), order_.end(), o.class_id) == order_.end()) {continue;}
         if (!hasPlacement(o.class_id)) {skip(o, "no applicable placement rule"); continue;}
-        if (pending_verifications_.count(o.object_id) || classIssue(o.class_id)) {deferred = true; continue;}
+        if (classIssue(o.class_id)) {deferred = true; continue;}
         if (sorted(o)) {continue;}
+        // Unseen IDs of the same class may be aliases of a released but unverified load.
+        if (std::any_of(pending_verifications_.begin(), pending_verifications_.end(), [&](const auto & entry) {
+          const auto & pending = entry.second;
+          return o.class_id == pending.source.class_id && !pending.peers.count(o.object_id);
+        })) {deferred = true; continue;}
         if (o.tracking_uncertain) {deferred = true; continue;}
         const auto attempt = attempts_.find(o.object_id);
         if (attempt != attempts_.end()) {
@@ -1083,19 +1147,48 @@ private:
         idle_ = false;
         shortage_since_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
         if (!pick_client_->action_server_is_ready()) {waiting("Waiting for PickPlace server"); return;}
+        if (!candidate_wait_done_) {
+          std::vector<Object> ready;
+          for (const auto & object : candidates) {
+            std::string reason;
+            if (freshCandidates(object, reason)) {ready.push_back(object);}
+          }
+          if (!ready.empty()) {
+            candidates = std::move(ready);
+            candidate_wait_done_ = true;
+          } else {
+            const auto current = Clock::now();
+            if (!candidate_wait_started_) {
+              candidate_wait_started_ = current;
+              RCLCPP_INFO(get_logger(), "Waiting up to %.2fs for the first fresh GraspNet candidate",
+                candidate_first_wait_);
+            }
+            if (current - *candidate_wait_started_ < std::chrono::duration<double>(candidate_first_wait_)) {return;}
+            candidate_wait_done_ = true;
+            RCLCPP_INFO(get_logger(), "First GraspNet candidate wait expired");
+          }
+        }
         const auto object = selectTarget(candidates);
+        active_peers_.clear();
+        for (const auto & other : objects) {
+          if (other.class_id == object.class_id && other.object_id != object.object_id && !other.tracking_uncertain) {
+            active_peers_.insert(other.object_id);
+          }
+        }
         dispatch(object, static_cast<size_t>(freeSlot(object, objects)));
       } else if (deferred || (no_slots && slots_full_policy_ == "wait")) {
         // 等待必须有出口：槽位/候选持续不可用时按 shortage_timeout 结束，
         // 否则一个放置失败就能让整个任务永久挂住。
-        if (no_slots) {
+        const bool unresolved = !pending_verifications_.empty();
+        if (unresolved ? finish_mode_ == "batch" : no_slots) {
           if (shortage_since_.nanoseconds() == 0) {shortage_since_ = now();}
           else if ((now() - shortage_since_).seconds() >= shortage_timeout_) {
-            finish(attempts_.empty(), shortageText() + "; no placement candidate became available");
+            if (unresolved) {finish(false, "Placement identity unresolved; not dispatching possible aliases");}
+            else {finish(attempts_.empty(), shortageText() + "; no placement candidate became available");}
             return;
           }
         }
-        waiting(no_slots ?
+        waiting(unresolved ? "Waiting for reliable placement identity" : no_slots ?
           (shortage_ == Shortage::REJECTED ?
           "Placement candidates rejected by precheck; waiting for change" :
           "No free placement slot; waiting for space") :
@@ -1121,7 +1214,7 @@ private:
   rclcpp::TimerBase::SharedPtr timer_;
   Objects::ConstSharedPtr observations_;
   std::map<std::string, Verification> pending_verifications_;
-  std::map<std::string, CachedCandidates> candidates_;
+  std::map<std::string, Candidates::ConstSharedPtr> candidates_;
   std::shared_ptr<SortHandle> task_;
   PickHandle::SharedPtr active_pick_;
   NamedHandle::SharedPtr active_named_;
@@ -1146,6 +1239,8 @@ private:
   std::map<std::string, Attempt> attempts_;
   Object active_object_;
   Slot active_slot_{};
+  std::set<std::string> active_peers_;
+  std::map<std::string, tf2::Vector3> previous_positions_;
   tf2::Vector3 tool_to_tcp_;
   std::vector<Class> default_order_, order_;
   std::vector<double> workspace_min_, workspace_max_;
@@ -1160,6 +1255,9 @@ private:
   double shortage_timeout_;
   double candidate_max_age_;
   double candidate_max_drift_;
+  double candidate_first_wait_;
+  std::optional<Clock::time_point> candidate_wait_started_;
+  bool candidate_wait_done_ = true;
   int max_attempts_, max_candidate_attempts_, max_candidate_reevaluations_, max_objects_;
   int64_t recovery_request_id_ = 0;
   uint64_t sequence_ = 0, processed_sequence_ = 0;

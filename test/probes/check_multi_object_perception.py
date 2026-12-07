@@ -2,6 +2,7 @@
 """合成标签/深度验证多实例 ID、轻微移动、漏检重现、歧义与 TF 故障。"""
 import argparse
 import copy
+import math
 import os
 from pathlib import Path
 import signal
@@ -40,10 +41,13 @@ def main():
             '--ros-args', '-p', 'labels_topic:=/probe/labels', '-p', 'depth_topic:=/probe/depth',
             '-p', 'camera_info_topic:=/probe/info', '-p', 'objects_topic:=/probe/objects',
             '-p', 'objects_frame:=base_link'], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        def feed(regions, frame='base_link', seconds=0.5):
+        def feed(regions, frame='base_link', seconds=0.5, mask=None):
             data = np.zeros((120,160), dtype=np.uint8)
             for u,color in regions:
                 data[58:63, u-2:u+3] = color
+            if mask is not None:
+                data[mask] = 4
+            distances = np.where(data != 0, 0.50, 0.47).astype(np.float32)
             start = len(received)
             deadline = time.monotonic()+seconds
             while time.monotonic()<deadline:
@@ -58,7 +62,7 @@ def main():
                 image.encoding='mono8'; image.step=160; image.data=data.tobytes()
                 depth=copy.deepcopy(image)
                 depth.encoding='32FC1'; depth.step=160*4
-                depth.data=np.full((120,160),0.5,dtype=np.float32).tobytes()
+                depth.data=distances.tobytes()
                 labels.publish(image); depths.publish(depth)
                 rclpy.spin_once(node, timeout_sec=0.03)
                 if process.poll() is not None:
@@ -80,15 +84,28 @@ def main():
             assert len(received[-1].objects)==2
             feed([(78,2)])
             assert received[-1].objects[0].tracking_uncertain
-            feed([(60,4)])
+            feed([(60,254)])
             assert not received[-1].objects
-            assert 'undefined class 4' in received[-1].issues
+            assert 'undefined class 254' in received[-1].issues
+            # At 0.5 m and 200 px focal length, a 30 mm top face spans 12 px.
+            y, x = np.indices((120, 160))
+            u, v = (x - 80 + y - 60) / math.sqrt(2), (y - 60 - (x - 80)) / math.sqrt(2)
+            square = (abs(u) <= 6) & (abs(v) <= 6)
+            feed([], mask=square)
+            yellow, = received[-1].objects
+            q = yellow.pose.orientation
+            yaw = 2 * math.atan2(q.z, q.w)
+            assert yellow.face_yaw_valid
+            assert abs(math.remainder(yaw - math.pi / 4, math.pi / 2)) < math.radians(5)
+            feed([], mask=square & (u <= 0))
+            yellow, = received[-1].objects
+            assert not yellow.face_yaw_valid
             feed([(63,1),(100,1)], frame='missing_optical_frame', seconds=0.2)
             # 排空故障切换前在途的回调；随后故障帧不应产生空 objects。
             before=len(received)
             new=feed([(63,1),(100,1)], frame='missing_optical_frame', seconds=0.4)
             assert not new, [len(m.objects) for m in new]
-            print('PASS perception: two red IDs, movement, reappearance, ambiguity, TF fault', flush=True)
+            print('PASS perception: instance tracking, yellow yaw, occlusion and TF fault', flush=True)
         finally:
             if process.poll() is None:
                 os.killpg(process.pid,signal.SIGINT)

@@ -100,6 +100,16 @@ kill -KILL <PID>
 
 ## 场景与一键启动
 
+GraspNet 入口在首个可抓目标出现后，最多等待 8 秒获取新鲜候选。有候选时按 Planner 策略从可用目标中派发，超时后继续分拣。可通过 `-- grasp_candidate_first_wait:=0` 关闭这次等待。
+
+使用 `./script/pick_graspnet.sh --capture-dir log/graspnet_capture` 可将本次推理的深度、标签、内参、TF 和模型输出保存在独立子目录。执行器日志里的动作 ID、候选批内排名和观测时间可对应到采集文件。可用现有评估工具回放其中一帧：
+
+```bash
+python3 test/graspnet_eval.py --replay-manifest log/graspnet_capture/run.XXXXXX/1/manifest.json
+```
+
+回放默认用同一个种子运行两次，再换一个种子运行一次，输出 `replay.yaml`。报告按物体列出首选原始候选的位置、接近轴和开合轴变化。
+
 检测器可在总配置中选 `detector: cv`（默认）或 `detector: yolo`。
 YOLO 的外部工具与 ROS 适配节点需要预先分别构建，模型需包含项目所用类别，见
 [tools/yolo/README.md](../tools/yolo/README.md)。入口不变，也可临时覆盖：

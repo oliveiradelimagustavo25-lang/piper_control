@@ -79,20 +79,22 @@ struct MotionController::Impl
     return group && state.setFromIK(group, pose, arm->getEndEffectorLink(), options.ik_timeout);
   }
 
-  bool planAndExecute(Group & group)
+  MotionResult planAndExecute(Group & group)
   {
     Group::Plan plan;
     const auto planned = group.plan(plan);
     if (planned != moveit::core::MoveItErrorCode::SUCCESS) {
       RCLCPP_ERROR(node->get_logger(), "Planning failed, MoveIt code: %d", planned.val);
-      return false;
+      return MotionResult::NOT_EXECUTED;
     }
-    const auto executed = group.execute(plan);
-    if (executed != moveit::core::MoveItErrorCode::SUCCESS) {
+    try {
+      const auto executed = group.execute(plan);
+      if (executed == moveit::core::MoveItErrorCode::SUCCESS) {return MotionResult::SUCCEEDED;}
       RCLCPP_ERROR(node->get_logger(), "Execution failed, MoveIt code: %d", executed.val);
-      return false;
+    } catch (const std::exception & error) {
+      RCLCPP_ERROR(node->get_logger(), "Execution not confirmed: %s", error.what());
     }
-    return true;
+    return MotionResult::EXECUTION_UNCONFIRMED;
   }
 
   bool namedTarget(Group & group, const std::string & name)
@@ -103,7 +105,7 @@ struct MotionController::Impl
       RCLCPP_ERROR(node->get_logger(), "Unknown named target: %s", name.c_str());
       return false;
     }
-    return planAndExecute(group);
+    return planAndExecute(group) == MotionResult::SUCCEEDED;
   }
 };
 
@@ -177,7 +179,7 @@ bool MotionController::moveToJoints(const std::vector<double> & joints)
     RCLCPP_ERROR(impl_->node->get_logger(), "Joint target is outside configured bounds");
     return false;
   }
-  return impl_->planAndExecute(arm);
+  return impl_->planAndExecute(arm) == MotionResult::SUCCEEDED;
 }
 
 bool MotionController::moveToPose(
@@ -216,7 +218,7 @@ bool MotionController::moveToPose(const geometry_msgs::msg::PoseStamped & pose, 
   bool success = false;
   if (!cartesian) {
     if (arm.setPoseTarget(target)) {
-      success = impl_->planAndExecute(arm);
+      success = impl_->planAndExecute(arm) == MotionResult::SUCCEEDED;
     } else {
       RCLCPP_ERROR(impl_->node->get_logger(), "MoveIt rejected pose target");
     }
@@ -257,18 +259,23 @@ bool MotionController::openGripper()
 
 bool MotionController::moveGripperToJoints(const std::vector<double> & joints)
 {
+  return commandGripper(joints) == MotionResult::SUCCEEDED;
+}
+
+MotionController::MotionResult MotionController::commandGripper(const std::vector<double> & joints)
+{
   std::lock_guard<std::mutex> lock(impl_->mutex);
   auto & gripper = *impl_->gripper;
   if (joints.size() != gripper.getVariableCount() ||
     !std::all_of(joints.begin(), joints.end(), [](double v) { return std::isfinite(v); }))
   {
     RCLCPP_ERROR(impl_->node->get_logger(), "Invalid gripper joint target");
-    return false;
+    return MotionResult::NOT_EXECUTED;
   }
   gripper.setStartStateToCurrentState();
   if (!gripper.setJointValueTarget(joints)) {
     RCLCPP_ERROR(impl_->node->get_logger(), "Gripper target is outside configured bounds");
-    return false;
+    return MotionResult::NOT_EXECUTED;
   }
   return impl_->planAndExecute(gripper);
 }

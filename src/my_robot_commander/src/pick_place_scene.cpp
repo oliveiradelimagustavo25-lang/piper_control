@@ -46,6 +46,24 @@ moveit_msgs::msg::CollisionObject box(
   object.primitive_poses.push_back(primitive_pose);
   return object;
 }
+// Visual objectShape() creates one primitive centered at the reported pose.
+bool containsCenter(const moveit_msgs::msg::CollisionObject & shape, const geometry_msgs::msg::Point & point)
+{
+  const auto & origin = shape.pose.position;
+  tf2::Quaternion rotation;
+  tf2::fromMsg(shape.pose.orientation, rotation);
+  const auto p = tf2::quatRotate(rotation.inverse(),
+    tf2::Vector3(point.x - origin.x, point.y - origin.y, point.z - origin.z));
+  const auto & primitive = shape.primitives.front();
+  using Primitive = shape_msgs::msg::SolidPrimitive;
+  const auto & d = primitive.dimensions;
+  if (primitive.type == Primitive::BOX) {
+    return std::abs(p.x()) < d[0] / 2 && std::abs(p.y()) < d[1] / 2 && std::abs(p.z()) < d[2] / 2;
+  }
+  return primitive.type == Primitive::CYLINDER && std::hypot(p.x(), p.y()) < d[Primitive::CYLINDER_RADIUS] &&
+         std::abs(p.z()) < d[Primitive::CYLINDER_HEIGHT] / 2;
+}
+
 moveit_msgs::msg::PlanningScene diff()
 {
   moveit_msgs::msg::PlanningScene result;
@@ -118,7 +136,12 @@ moveit_msgs::msg::PlanningScene PickPlaceScene::placementScene(
   auto scene = snapshot(Components::ROBOT_STATE | Components::ROBOT_STATE_ATTACHED_OBJECTS |
     Components::WORLD_OBJECT_GEOMETRY | Components::OCTOMAP | Components::TRANSFORMS |
     Components::ALLOWED_COLLISION_MATRIX | Components::LINK_PADDING_AND_SCALING);
-  // 仅修改本地快照，将目标从抓取点移到预计放置中心；保持真实场景不变。
+  // Model release with the target at its placement pose, not also attached to the hand.
+  // This is a local hypothetical snapshot: the live carrying attachment and every other
+  // attached/world object must remain unchanged.
+  auto & attached = scene.robot_state.attached_collision_objects;
+  attached.erase(std::remove_if(attached.begin(), attached.end(),
+    [&](const auto & object) {return object.object.id == target_id_;}), attached.end());
   auto & objects = scene.world.collision_objects;
   objects.erase(std::remove_if(objects.begin(), objects.end(),
     [&](const auto & object) {return object.id == target_id_;}), objects.end());
@@ -144,8 +167,12 @@ void PickPlaceScene::sync(
   const double age = (node_->now() - stamp).seconds();
   if (stamp.nanoseconds() != 0 && (age < -0.1 || age > 2.0)) {return;}
   auto update = diff();
+  std::map<std::string, size_t> visible;
+  for (const auto & object : observations->objects) {++visible[object.object_id];}
+  std::map<std::string, VisualShape> current;
   for (const auto & object : observations->objects) {
-    if (object.object_id.empty() || object.object_id == held_id_ || object.tracking_uncertain) {continue;}
+    if (object.object_id.empty() || object.object_id == held_id_ || object.tracking_uncertain ||
+      visible.at(object.object_id) != 1) {continue;}
     try {
       geometry_msgs::msg::PoseStamped pose;
       pose.header = observations->header;
@@ -161,28 +188,56 @@ void PickPlaceScene::sync(
         pose = tf_.transform(pose, frame_, tf2::durationFromSec(0.1));
       }
       auto shape = objectShape(object.object_id, pose, object.dimensions, object.class_id);
-      // 完成校验后才处理别名，坏尺寸不能误删已有碰撞物体。
-      // 仅合并同一位置的视觉别名，不把离开视野的障碍当作已消失。
-      for (auto it = visual_objects_.begin(); it != visual_objects_.end();) {
-        const auto & old = it->second.pose.position;
-        const auto & current = pose.pose.position;
-        if (it->first != object.object_id && it->first != held_id_ &&
-          std::hypot(std::hypot(old.x - current.x, old.y - current.y), old.z - current.z)
-          < alias_distance_)
-        {
-          auto remove = it->second;
-          remove.operation = remove.REMOVE;
-          update.world.collision_objects.push_back(remove);
-          it = visual_objects_.erase(it);
-        } else {++it;}
-      }
-      visual_objects_[object.object_id] = shape;
-      update.world.collision_objects.push_back(shape);
+      current.emplace(object.object_id, VisualShape{std::move(shape), object.class_id});
     } catch (const std::exception & error) {
       RCLCPP_WARN(node_->get_logger(), "Skipping invalid scene observation: %s", error.what());
     }
   }
-  if (!update.world.collision_objects.empty()) {apply(update);}
+  const auto color = [&](uint16_t id) {
+    const auto entry = std::find_if(classes_.begin(), classes_.end(), [id](const auto & c) {return c.id == id;});
+    return entry == classes_.end() ? 0 : static_cast<int>(entry->color);
+  };
+  std::map<std::string, std::vector<std::string>> replacements;
+  std::map<std::string, size_t> old_matches;
+  for (const auto & [id, fresh] : current) {
+    for (const auto & [old_id, old] : visual_objects_) {
+      if (old_id == held_id_ || visible.count(old_id)) {continue;}
+      const auto & a = fresh.object.pose.position;
+      const auto & b = old.object.pose.position;
+      const bool near_alias = fresh.class_id == old.class_id &&
+        std::hypot(a.x - b.x, a.y - b.y, a.z - b.z) < alias_distance_;
+      using Primitive = shape_msgs::msg::SolidPrimitive;
+      const auto fresh_type = fresh.object.primitives.front().type;
+      const auto old_type = old.object.primitives.front().type;
+      const bool box_and_cylinder = (fresh_type == Primitive::BOX && old_type == Primitive::CYLINDER) ||
+        (fresh_type == Primitive::CYLINDER && old_type == Primitive::BOX);
+      // An absent box/cylinder of the same color is a classification alias only if their interiors
+      // mutually contain both centers. Mere overlap, missed detections and distinct colors do not suffice.
+      const bool conflicting_class = box_and_cylinder && color(fresh.class_id) != 0 &&
+        color(fresh.class_id) == color(old.class_id) &&
+        containsCenter(fresh.object, b) && containsCenter(old.object, a);
+      if (near_alias || conflicting_class) {
+        replacements[id].push_back(old_id);
+        ++old_matches[old_id];
+      }
+    }
+  }
+  std::vector<std::string> retired;
+  for (const auto & [id, aliases] : replacements) {
+    if (aliases.size() != 1 || old_matches.at(aliases.front()) != 1) {continue;}
+    auto remove = visual_objects_.at(aliases.front()).object;
+    retired.push_back(remove.id);
+    remove.operation = remove.REMOVE;
+    update.world.collision_objects.push_back(remove);
+  }
+  for (const auto & entry : current) {update.world.collision_objects.push_back(entry.second.object);}
+  if (update.world.collision_objects.empty()) {return;}
+  apply(update);
+  for (const auto & id : retired) {
+    RCLCPP_INFO(node_->get_logger(), "Replaced overlapping visual collision alias %s", id.c_str());
+    visual_objects_.erase(id);
+  }
+  for (const auto & [id, fresh] : current) {visual_objects_.insert_or_assign(id, fresh);}
 }
 
 moveit_msgs::msg::CollisionObject PickPlaceScene::objectShape(
@@ -214,9 +269,9 @@ void PickPlaceScene::prepare(
 {
   target_id_ = id;
   target_ = objectShape(id, pose, dimensions, class_id);
+  target_class_id_ = class_id;
   auto update = diff();
   update.world.collision_objects.push_back(target_);
-  visual_objects_[id] = target_;
   collision_detection::AllowedCollisionMatrix matrix(collisionMatrix());
   previous_touch_.clear();
   for (const auto & link : touch_links_) {
@@ -227,6 +282,7 @@ void PickPlaceScene::prepare(
   }
   matrix.getMessage(update.allowed_collision_matrix);
   apply(update);
+  visual_objects_.insert_or_assign(id, VisualShape{target_, class_id});
 }
 
 void PickPlaceScene::attach()
@@ -276,7 +332,7 @@ void PickPlaceScene::release()
   update.robot_state.attached_collision_objects.push_back(remove);
   update.world.collision_objects.push_back(object);
   apply(update);
-  visual_objects_[held_id_] = object;
+  visual_objects_.insert_or_assign(held_id_, VisualShape{object, target_class_id_});
   held_id_.clear();
 }
 

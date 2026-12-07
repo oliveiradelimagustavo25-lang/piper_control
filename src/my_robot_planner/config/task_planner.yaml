@@ -43,6 +43,7 @@ task_planner:
     grasp_candidates_topic: /grasp/candidates
     grasp_candidate_max_age: 20.0
     grasp_candidate_max_drift: 0.02
+    grasp_candidate_first_wait: 0.0  # s，传统入口立即派发；GraspNet 入口默认覆盖为 8 s
 
     # 空列表不限制区域。可填写 base_link 下的 xyz 下界/上界；放置点可在区内。
     workspace_min: []

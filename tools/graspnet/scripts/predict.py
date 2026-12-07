@@ -118,6 +118,35 @@ def evaluate_stage(array, matrix, targets, tol, top_k=1):
                 approach_deg_med=float(np.median(approach)) if len(array) else None)
 
 
+def online_proposals(arrays, matrix, targets, params, top_k, group_type):
+    """Preserve near-vertical alternatives before score-based suppression."""
+    tol = params.get('attrib_tol_m', .02)
+    threshold = np.cos(np.radians(params['preferred_tilt_deg']))
+
+    def preferred(array, center):
+        delta = array[:, 13:16] @ matrix[:3, :3].T + matrix[:3, 3] - center
+        approach = array[:, 4:13].reshape(-1, 3, 3)[:, :, 0] @ matrix[:3, :3].T
+        return ((-approach[:, 2] >= threshold) & (np.linalg.norm(delta[:, :2], axis=1) <= tol)
+                & (np.abs(delta[:, 2]) <= tol))
+
+    result = []
+    available = arrays['after_collision']
+    generic = arrays['after_nms']
+    for target in targets:
+        near_vertical = available[preferred(available, target['center'])]
+        choices = []
+        if len(near_vertical):
+            group = group_type(near_vertical).nms()
+            group.sort_by_score()
+            choices = evaluate_stage(group.grasp_group_array, matrix, [target], tol, top_k)['proposals']
+        result.extend(choices)
+        remaining = top_k - len(choices)
+        if remaining > 0:
+            other = generic[~preferred(generic, target['center'])]
+            result.extend(evaluate_stage(other, matrix, [target], tol, remaining)['proposals'])
+    return result
+
+
 def load_model(weights, seed):
     # Heavy dependencies stay out of reporting and CPU regression checks.
     import torch
@@ -153,6 +182,8 @@ def main():
         parser.error('Weights missing; see tools/graspnet/models/README.md or pass --weights')
     manifest = json.loads(Path(args.input).read_text())
     params, items = manifest['params'], manifest['items']
+    if 'preferred_tilt_deg' in params and not 0 < params['preferred_tilt_deg'] < 90:
+        parser.error('preferred_tilt_deg must be between 0 and 90')
     if params['sample_mode'] not in ('scene_random', 'masked_random', 'masked_voxel'):
         parser.error('Unknown sample_mode')
     if (params['n_points'] < 1 or params['voxel_m'] <= 0 or params['collision_voxel'] <= 0 or
@@ -232,6 +263,10 @@ def main():
         stages = {stage: evaluate_stage(arrays[stage], matrix, item['targets'],
                                        params.get('attrib_tol_m', .02), args.top_k)
                   for stage in STAGES}
+        online = {}
+        if 'preferred_tilt_deg' in params:
+            online['online_proposals'] = online_proposals(
+                arrays, matrix, item['targets'], params, args.top_k, group_type)
         post_ms = (time.perf_counter()-t0)*1000
         array_path = arrays_dir/f'{index:05d}.npz'
         # Preserve every candidate at native precision, full rotations and source transform.
@@ -242,7 +277,7 @@ def main():
                                         after_collision=len(arrays['after_collision']),
                                         after_nms=len(arrays['after_nms']),
                                         width_pass=len(arrays['width_filtered'])),
-                            stages=stages, candidate_arrays=str(array_path.relative_to(output.parent)),
+                            stages=stages, candidate_arrays=str(array_path.relative_to(output.parent)), **online,
                             timings_ms=dict(cloud=cloud_ms, forward=forward_ms, post=post_ms)))
         save()
         print(f'{index+1}/{len(items)} {item["id"]}: '
@@ -255,7 +290,7 @@ def main():
                 continue
             stamp = float(item.get('stamp', 0.0))
             lines.append(f'ITEM {index} {stamp:.6f} {item["class"]}')
-            for entry in result['stages']['after_nms']['proposals']:
+            for entry in result.get('online_proposals', result['stages']['after_nms']['proposals']):
                 p, q = entry['position'], entry['quaternion']
                 lines.append('BEST {} {} {} {:.6f} {:.6f} {:.6f} {:.6f} {:.6f} '
                              '{:.6f} {:.6f} {:.4f} {:.3f}'.format(

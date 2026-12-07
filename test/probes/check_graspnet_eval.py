@@ -31,6 +31,32 @@ def grasp(width, x=0.3, angle=0.):
 
 
 class EvaluationCheck(unittest.TestCase):
+    def test_online_preference_preserves_near_vertical_before_nms(self):
+        class Group:
+            def __init__(self, array):
+                self.grasp_group_array = array
+
+            def nms(self):
+                return Group(self.grasp_group_array[:1])
+
+            def sort_by_score(self):
+                pass
+
+        tilted, vertical = grasp(.05), grasp(.05)
+        tilted[0], vertical[0] = .98, .70
+        vertical[4:13] = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]]).ravel()
+        arrays = {'after_collision': np.array([tilted, vertical]), 'after_nms': np.array([tilted])}
+        targets = [{'body': 'red_cube_1', 'center': [.3, 0, .1]}]
+        proposals = predict.online_proposals(arrays, np.eye(4), targets,
+                                             {'preferred_tilt_deg': 25}, 2, Group)
+        np.testing.assert_allclose([entry['score'] for entry in proposals], [.70, .98])
+
+    def test_replay_treats_opposite_opening_axes_as_equivalent(self):
+        reference = {'position': [0, 0, 0], 'quaternion': [0, 0, 0, 1]}
+        reversed_opening = {'position': [0.003, 0, 0], 'quaternion': [0, 0, 1, 0]}
+        self.assertEqual(evaluate.compare_reference(reference, reversed_opening),
+                         {'position_mm': 3.0, 'approach_deg': 0.0, 'opening_deg': 0.0})
+
     def test_nms_return_value_is_used_before_width_filter(self):
         class Group:
             def __init__(self, array):

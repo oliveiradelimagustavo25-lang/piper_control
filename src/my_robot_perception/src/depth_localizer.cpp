@@ -317,6 +317,7 @@ private:
             const double top = *upper;
             tf2::Vector3 lower(1e9, 1e9, 0), higher(-1e9, -1e9, 0);
             std::vector<float> top_heights;
+            std::vector<cv::Point2f> footprint;
             for (const auto & point : surface) {
               if (std::abs(point.z() - top) > top_tolerance_) {continue;}
               lower.setX(std::min(lower.x(), point.x()));
@@ -324,6 +325,7 @@ private:
               higher.setX(std::max(higher.x(), point.x()));
               higher.setY(std::max(higher.y(), point.y()));
               top_heights.push_back(point.z());
+              footprint.emplace_back(point.x(), point.y());
             }
             const double center_z = median(top_heights) - definition.dimensions[2] / 2;
             // 在目标附近稀疏采样背景；仅在多数点落于同一水平面时检查穿入支撑面。
@@ -368,6 +370,26 @@ private:
             object.pose.position.y = (lower.y() + higher.y()) / 2;
             object.pose.position.z = center_z;
             object.pose.orientation.w = 1.0;
+            // 只有近似完整的方形顶面才提供侧面方向，避免遮挡碎片主导排序。
+            const double side = definition.dimensions[0];
+            if (definition.geometry == "box" &&
+              std::abs(side - definition.dimensions[1]) <= 0.05 * side && footprint.size() >= 25)
+            {
+              std::vector<cv::Point2f> hull;
+              cv::convexHull(footprint, hull);
+              const auto hull_area = cv::contourArea(hull);
+              const auto rectangle = cv::minAreaRect(footprint);
+              const auto extent = rectangle.size;
+              if (std::min(extent.width, extent.height) >= 0.78 * side &&
+                std::max(extent.width, extent.height) <= 1.15 * side &&
+                hull_area >= 0.8 * extent.area())
+              {
+                tf2::Quaternion orientation;
+                orientation.setRPY(0, 0, std::remainder(rectangle.angle * M_PI / 180.0, M_PI / 2.0));
+                object.pose.orientation = tf2::toMsg(orientation);
+                object.face_yaw_valid = true;
+              }
+            }
             objects.objects.push_back(object);
           }
         }
@@ -464,12 +486,31 @@ private:
       std::ostringstream label;
       label << object.object_id << " " << objects.header.frame_id << std::fixed << std::setprecision(3)
             << " (" << p.x << ", " << p.y << ", " << p.z << ") m";
+      if (object.face_yaw_valid) {
+        const auto & q = object.pose.orientation;
+        label << " face yaw " << std::setprecision(1) << 360.0 * std::atan2(q.z, q.w) / M_PI << " deg";
+      }
       marker.id = 1;
       marker.type = Marker::TEXT_VIEW_FACING;
       marker.pose.position.z += 0.025;
       marker.scale.z = 0.012;
       marker.text = label.str();
       markers.markers.push_back(marker);
+      if (object.face_yaw_valid) {
+        Marker axes = marker;
+        axes.id = 2;
+        axes.type = Marker::LINE_LIST;
+        axes.pose = object.pose;
+        axes.scale.x = 0.002;
+        axes.color.r = 1.0f; axes.color.g = 0.8f; axes.color.b = 0.15f;
+        const double x = object.dimensions.x / 2.0;
+        const double y = object.dimensions.y / 2.0;
+        axes.points.resize(4);
+        for (auto & point : axes.points) {point.z = object.dimensions.z / 2.0 + 0.003;}
+        axes.points[0].x = -x; axes.points[1].x = x;
+        axes.points[2].y = -y; axes.points[3].y = y;
+        markers.markers.push_back(axes);
+      }
     }
     markers_pub_->publish(markers);
   }
