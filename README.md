@@ -110,6 +110,9 @@ python3 test/robot_control.py
 
 # 自动检查状态、时钟、控制器和小幅轨迹
 python3 test/probes/check_robot_control.py
+
+# 采集运动段首抖动；可加 --gravity-compensation 做临时模型对照
+python3 test/probes/check_motion_start.py
 ```
 
 `mujoco.launch.py headless:=true` 可无窗口运行；`with_moveit:=false` 保留完整世界与控制器；`with_motion:=false` 关闭执行、规划与感知层；`sim_speed_factor:=0.5` 设置半速仿真。场景、控制器、执行配置和常用运动参数均提供 arguments，使用 `--show-args` 查看，定义见 [bringup/README.md](src/my_robot_bringup/README.md)。交互测试继承终端 ROS 域，自动探针默认使用域 184。机器人本体测试与完整仿真实例应独立运行，避免同域出现多个控制仿真；控制、运动和感知三个分层可在同一 ROS 域中依次启动并配合。正式入口默认启动任务规划器和颜色、深度感知；任务需要通过 Action 显式触发，不启动 ArUco 检测。
@@ -172,7 +175,7 @@ ros2 action send_goal --feedback /manipulation/move_to_named \
 
 `./script/pick_graspnet.sh` 默认使用项目第二轮八类别 YOLO 模型，并启动 `grasp_candidate_publisher` 发布抓取姿态和开口宽度。可用 `-- detector:=cv` 切换检测器，或用 `-- yolo_model:=/path/to/model.onnx` 指定模型。RViz 可查看模型参考位姿、选定 TCP 和闭爪前由 TF 测得的 TCP。架构为**数据驱动降级**：
 
-- 候选在线且新鲜（≤20 s、位移≤20 mm）→ 执行器按 score 降序尝试候选，取第一个通过准入（倾角≤25°、偏心≤20 mm、开口粗筛）且放置 IK 可解的变体；
+- 候选在线且新鲜（≤20 s、位移≤20 mm）→ 执行器依次检查候选；可信方形顶面方向可用且启用几何排序时，优先考虑侧面对齐与偏心，否则沿候选输入顺序检查。跳过明确属于其他物体的候选，并检查倾角、偏心、开口、抓取侧及放置侧 IK；
 - 候选缺席、过期或全部不合格 → 自动回退传统深度链路（固定向下抓取），无模式开关、无切换代码。
 
 ```bash
@@ -196,11 +199,17 @@ ros2 action send_goal --feedback /manipulation/move_to_named \
 
 候选话题 `/grasp/candidates`（`GraspCandidateArray`，按物体分组）；执行器参数见 [manipulation.yaml](src/my_robot_commander/config/manipulation.yaml) 的 `candidate_*` 段。推理工具独立于 ROS 环境运行（numpy 2.x 与 ROS 的 numpy 1.x 存在 ABI 冲突，跨环境传数据走进程边界）。
 
+当前发布器传递的是模型参考点，执行器用 `candidate_depth_offset` 估算夹持中心并预检。若视觉确认有可信的方块顶面，执行器用候选开合轴选择一组相对侧面，改为竖直居中的抓取目标，深度复用已有 `grasp_offset` 标定；日志 `square side refinement=yes` 区分这种几何修正。其他候选沿用模型的姿态和偏移。两种目标都要通过 IK 和碰撞检查，不能把模型参考点或 MoveIt 附着当作已验证的实际接触。
+抓取侧 IK 是基于当前状态种子的粗筛，单次未解出不代表目标绝对不可达；通过粗筛也不代表已通过路径碰撞检查或物理抓取验证。
+候选筛选还会在放置场景快照中检查松爪空间，若受阻则继续尝试后续候选；选定后执行器仍会在动作前复核。该检查不代表带载退出与搬运路径已经通过碰撞预检。
+
 > **许可声明**：`tools/graspnet/third_party/graspnet-baseline/` 含上游代码，其 LICENSE 限定“学术或非营利组织非商业研究使用”，**不受本仓库 Apache-2.0 覆盖**。商业使用须自行取得上游授权或替换该目录。
 
 ## 总配置与 YAML 覆盖关系
 
 [config/mujoco_launch.yaml](config/mujoco_launch.yaml) 是脚本使用的总启动配置，可调整窗口、仿真速度、分层开关、话题和 Action 名称等。初次构建后，修改该文件或其中默认指向的六份源码 YAML，**重新运行脚本即可生效，无需再次构建**；运行中的节点不会自动加载修改。
+
+当前总配置为段首抖动测试选择 `control_gravity_compensated.xml`：机器人启用重力补偿，场景物块仍受重力。该实验模型的抓放尚未通过最终位置核验；要恢复原模型，把 `robot_model` 改为 `../src/my_robot_description/mjcf/control.xml`。实验模型是机器人模型的独立副本，修改原始模型或执行器增益后需同步更新它。直接启动 launch 而未传 `launch_config` 时使用 launch 自身默认模型。
 
 ```bash
 # 使用默认总配置；ROS 域通过选项或环境变量设置

@@ -60,7 +60,9 @@ perception_config: ../src/my_robot_perception/config/perception.yaml
 
 # 可选的世界与规划配置（未设置时使用安装目录中的默认资源）。
 # scene_file: ../src/my_robot_world/basic/preview.xml
-# robot_model: ../src/my_robot_description/mjcf/control.xml
+# 实验：机器人重力补偿。物块仍受重力；抓放尚需验证。
+robot_model: ../src/my_robot_description/mjcf/control_gravity_compensated.xml
+# 切回原模型：robot_model: ../src/my_robot_description/mjcf/control.xml
 # planning_pipeline: ompl
 # observation_target: pose_1
 

@@ -26,6 +26,24 @@ python3 test/mujoco_world.py --check --render-camera /tmp/wrist.png
 
 关闭窗口或 Ctrl+C 后，`support/viewer.py` 等待本次查看器线程结束，再允许 Python 清理 GLFW。此辅助文件仅管理测试查看器生命周期；正式 ros2_control 入口独立运行。Ctrl+C 正常返回 130，窗口关闭正常返回 0。
 
+## 运动段首抖动采样
+
+加载 ROS 和工作区后，在空闲 ROS 域中运行：
+
+```bash
+python3 test/probes/check_motion_start.py --ros-domain-id 191
+python3 test/probes/check_motion_start.py --targets pose_1 pose_2 pose_1
+# 在临时机器人模型中验证重力补偿，保留关节力矩上限
+python3 test/probes/check_motion_start.py --gravity-compensation
+# 单独对照控制器起点模式，或与重力补偿组合
+python3 test/probes/check_motion_start.py --open-loop
+python3 test/probes/check_motion_start.py --gravity-compensation --open-loop
+```
+
+默认连续执行三次相同 `pose_1`，记录控制器目标、实际位置、速度、MuJoCo 执行器力矩和 MoveIt 发布的规划轨迹，输出至 `log/motion_start_<时间>/`。同时保留实际测试的 `robot.xml` 和 `controllers.yaml`。相机、视觉、RViz 关闭；物理世界和 MoveIt 保留。`--model` 可指定临时对照模型，`--output` 可指定输出目录。测试临时配置将状态发布率设为 100 Hz；`--gravity-compensation` 仅补偿机器人，并将补偿力计入关节执行器限制；`--open-loop` 不改变 MoveIt 轨迹首点。正式模型与控制器配置不变。
+
+Action 成功不等于没有抖动，也不代表物体实际夹住。2026-11-30 对照确认补偿能消除重复姿态的段首跳变，但补偿模型的单物块抓放未通过最终核验；正式抓放默认值尚未采用该补偿。
+
 ## ROS 安装与路径
 
 RViz 模式需要已构建并加载描述包：
@@ -74,6 +92,12 @@ python3 test/probes/check_robot_control.py --viewer
 每个阶段独立启动自己的仿真，测试结束后再运行其他阶段；避免相同 ROS 域的控制仿真互相干扰。`support/viewer.py` 只服务于前两个 Python 查看器，机器人控制窗口由原生插件负责。
 
 ## MoveIt 规划场景与碰撞
+
+候选选择与降级可使用 `python3 test/probes/check_planning_scene.py --grasp` 验证：错误物体和高空候选依次被拒绝，执行器应回退传统抓取。加上 `--reachable-candidate` 则验证错物体候选被拒后仍能选择后续可达候选。这两项检查 MoveIt 场景与动作流程；物体是否真正夹住仍需要物理或视觉核验。
+
+`python3 test/probes/check_planning_scene.py --candidate-release` 构造一个只挡住第一候选松爪路径的障碍，验证该候选被拒后继续采用第二候选，并在测试结束移除障碍。它检查放置时的松爪空间，不检查抓取后带载退出路径。
+
+额外回归：`--class-alias` 检查方块/圆柱误分类的碰撞体替换，同时保留同帧仍出现、关联歧义及不互含中心的障碍；`--close-plan-failure` 检查闭爪命令未发送时空载恢复；`--close-execution-failure` 检查执行结果不确定时保留可能负载。`--grasp --reachable-candidate` 还检查可信斜放方块的开合轴修正。上述检查不替代带真值的物理回放。
 
 ```bash
 python3 test/probes/check_planning_scene.py
