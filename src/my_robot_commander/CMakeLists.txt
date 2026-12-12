@@ -21,7 +21,7 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 
-add_library(motion_controller SHARED src/motion_controller.cpp)
+add_library(motion_controller SHARED lib/motion_controller.cpp)
 target_compile_features(motion_controller PUBLIC cxx_std_17)
 target_include_directories(motion_controller PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -29,7 +29,7 @@ target_include_directories(motion_controller PUBLIC
 ament_target_dependencies(motion_controller
   rclcpp geometry_msgs moveit_msgs moveit_ros_planning_interface moveit_core tf2)
 
-add_library(pick_place_scene SHARED src/pick_place_scene.cpp)
+add_library(pick_place_scene SHARED lib/pick_place_scene.cpp)
 target_compile_features(pick_place_scene PUBLIC cxx_std_17)
 target_include_directories(pick_place_scene PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

@@ -1,24 +1,29 @@
 // GraspNet 候选发布节点：消费现有观测链（objects/depth/labels），节流推理，
 // 发布 /grasp/candidates。数据驱动降级：本节点死亡只影响候选链；
 // /perception/objects 由 depth_localizer 独立发布，planner 行为自动退化为传统链路。
-// 推理通过子进程调用 tools/graspnet/scripts/predict.py（conda 环境，进程边界）。
+// 推理由一个常驻 conda Python 子进程（predict.py --serve）串行处理：模型只加载一次，
+// 每个请求只付采样、前向和后处理的成本；进程边界与解释器隔离保持不变。
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
+#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
+
+#include "graspnet_worker.hpp"
 
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <cv_bridge/cv_bridge.h>
@@ -68,11 +73,19 @@ public:
     predict_script_ = declare_parameter<std::string>("predict_script", "");
     weights_ = declare_parameter<std::string>("weights", "");
     work_root_ = declare_parameter<std::string>("work_root", "/tmp/graspnet_candidates");
+    // 单请求上限（含首次模型加载）；超时后终止并回收子进程，下个请求重新启动。
+    request_timeout_ = declare_parameter<double>("request_timeout", 60.0);
+    if (!std::isfinite(request_timeout_) || request_timeout_ <= 0) {
+      throw std::invalid_argument("request_timeout must be positive");
+    }
     min_pixels_ = declare_parameter<int>("min_pixels", 50);
     keep_work_dirs_ = declare_parameter<int>("keep_work_dirs", 2);
     if (keep_work_dirs_ < 0) {throw std::invalid_argument("keep_work_dirs must be non-negative");}
     // 每个目标保留前 K 个归属候选。top-1 常常偏心或腕部不可达，执行端需要备选。
     top_k_ = declare_parameter<int>("top_k", 5);
+    if (top_k_ < 1) {
+      throw std::invalid_argument("top_k must be at least 1");
+    }
     if (min_interval_ < 1.0) {
       throw std::invalid_argument("min_interval must be >= 1 s");
     }
@@ -93,7 +106,18 @@ public:
     } else if (!fs::exists(predict_script_)) {
       throw std::invalid_argument("predict_script does not exist: " + predict_script_);
     } else {
-      RCLCPP_INFO(get_logger(), "GraspNet candidates enabled via %s", predict_script_.c_str());
+      startup_log_path_ = (fs::path(work_root_) / "predict.log").string();
+      GraspnetWorker::Config config;
+      config.python = conda_python_;
+      config.script = predict_script_;
+      config.weights = weights_;
+      config.log_path = startup_log_path_;
+      config.top_k = top_k_;
+      config.request_timeout = request_timeout_;
+      config.cancel = &running_;   // 节点退出时中断等待，不阻塞关停
+      inference_worker_ = std::make_unique<GraspnetWorker>(config);
+      RCLCPP_INFO(get_logger(), "GraspNet candidates enabled via %s (lazy worker, timeout %.0f s)",
+        predict_script_.c_str(), request_timeout_);
     }
 
     const auto image_qos = rclcpp::SensorDataQoS().keep_last(30);
@@ -245,21 +269,26 @@ private:
       return;
     }
 
-    const auto seq = ++sequence_;
-    const fs::path dir = fs::path(work_root_) / std::to_string(seq);
-    std::error_code ec;
-    fs::create_directories(dir, ec);
-    if (ec) {
-      RCLCPP_ERROR(get_logger(), "cannot create work dir %s: %s",
-        dir.string().c_str(), ec.message().c_str());
+    const uint64_t seq = ++sequence_;   // 请求序号：仍是 manifest 的 seed 与 item id 来源
+    // 目录号与请求 seed 分开：每个请求必须是本次原子新建的空目录，不能读到上一轮或
+    // 跨重启遗留在同名目录里的旧输出。已存在的目录/同名文件一律跳过，绝不删除。
+    std::string dir_error;
+    const fs::path dir = graspnet_request::create_fresh_dir(
+      work_root_, next_dir_index_, kMaxDirProbes, &dir_error);
+    if (dir.empty()) {
+      RCLCPP_ERROR(get_logger(), "%s", dir_error.c_str());
       return;
     }
+    owned_dirs_.push_back(dir);
+    // 失败请求也受 keep_work_dirs 约束，长期断流也不会无限积累；只回收本次运行自己
+    // 创建的目录，keep_work_dirs=0（capture）全部保留。
+    graspnet_request::prune_owned_dirs(owned_dirs_, static_cast<size_t>(keep_work_dirs_));
     const auto depth_path = (dir / "depth.f32").string();
     const auto labels_path = (dir / "labels.png").string();
     const auto manifest_path = (dir / "manifest.json").string();
     const auto results_path = (dir / "results.json").string();
     const auto proposals_path = (dir / "proposals.txt").string();
-    const auto log_path = (dir / "predict.log").string();
+    const auto request_log_path = (dir / "predict.log").string();
 
     // 深度原始 float32（行优先）；labels 走 PNG；点云反投影由 predict.py 完成。
     std::ofstream raw(depth_path, std::ios::binary);
@@ -268,6 +297,10 @@ private:
         static_cast<std::streamsize>(depth.cols * depth.elemSize()));
     }
     raw.close();
+    if (!raw) {
+      RCLCPP_ERROR(get_logger(), "failed to write %s", depth_path.c_str());
+      return;
+    }
     if (!cv::imwrite(labels_path, labels)) {
       RCLCPP_ERROR(get_logger(), "failed to write %s", labels_path.c_str());
       return;
@@ -321,32 +354,40 @@ private:
     std::ofstream manifest_file(manifest_path);
     manifest_file << manifest.str();
     manifest_file.close();
+    if (!manifest_file) {
+      RCLCPP_ERROR(get_logger(), "failed to write %s", manifest_path.c_str());
+      return;
+    }
 
-    std::ostringstream command;
-    command << '"' << conda_python_ << "\" \"" << predict_script_ << "\""
-            << " --input \"" << manifest_path << "\" --out \"" << results_path << "\""
-            << " --proposals \"" << proposals_path << "\"";
-    if (!weights_.empty()) {
-      command << " --weights \"" << weights_ << "\"";
-    }
-    if (top_k_ > 1) {
-      command << " --top-k " << top_k_;
-    }
-    command << " > \"" << log_path << "\" 2>&1";
     const builtin_interfaces::msg::Time observation_stamp = stamp;
     RCLCPP_INFO(get_logger(), "inference request %llu: %zu class item(s), stamp=%d.%09u, manifest=%s",
       static_cast<unsigned long long>(seq), visible.size(), observation_stamp.sec,
       observation_stamp.nanosec, manifest_path.c_str());
-    const int code = std::system(command.str().c_str());
-    if (code != 0) {
-      RCLCPP_WARN(get_logger(), "predict.py failed (exit %d); see %s",
-        code, log_path.c_str());
+    GraspnetWorker::Reply reply;
+    std::string failure;
+    const auto request_started = std::chrono::steady_clock::now();
+    if (!inference_worker_->run(manifest_path, results_path, proposals_path,
+      request_log_path, &reply, &failure))
+    {
+      RCLCPP_WARN(get_logger(), "inference request %llu failed: %s; see %s",
+        static_cast<unsigned long long>(seq), failure.c_str(), request_log_path.c_str());
       return;
     }
+    const double request_ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - request_started).count();
+    RCLCPP_INFO(get_logger(),
+      "request %llu inference ok in %.0f ms (worker %.0f ms, %d item(s), %d error(s), load %.0f ms, warmup %.0f ms)",
+      static_cast<unsigned long long>(seq), request_ms, reply.elapsed_ms, reply.items,
+      reply.item_errors, reply.load_ms, reply.warmup_ms);
 
     // 解析行式候选：BEST <item> <object_id> <rank> <x y z> <qx qy qz qw> <width> <score>
     // 同一 object_id 的多条已按 score 降序写出，按出现顺序分组即可。
     std::ifstream proposals(proposals_path);
+    if (!proposals) {
+      RCLCPP_WARN(get_logger(), "request %llu proposals unreadable: %s",
+        static_cast<unsigned long long>(seq), proposals_path.c_str());
+      return;
+    }
     std::string line;
     std::vector<GraspCandidateArray> batches;
     std::map<std::string, size_t> batch_of;
@@ -412,36 +453,6 @@ private:
     debug_poses_pub_->publish(poses);
     RCLCPP_INFO(get_logger(), "request %llu published %d candidate(s) in %zu batch(es)",
       static_cast<unsigned long long>(seq), published, batches.size());
-
-    prune_work_dirs();
-  }
-
-  void prune_work_dirs()
-  {
-    if (keep_work_dirs_ == 0) {return;}
-    try {
-      std::vector<fs::path> dirs;
-      for (const auto & entry : fs::directory_iterator(fs::path(work_root_))) {
-        if (entry.is_directory()) {
-          dirs.push_back(entry.path());
-        }
-      }
-      std::sort(dirs.begin(), dirs.end(), [](const fs::path & a, const fs::path & b) {
-        // 目录名是递增序号，按数值排序；字典序会把 "15" 排在 "8" 前面，误删最新目录。
-        try {
-          return std::stoll(a.stem().string()) < std::stoll(b.stem().string());
-        } catch (const std::invalid_argument &) {
-          return a < b;
-        }
-      });
-      std::error_code ec;
-      while (dirs.size() > static_cast<size_t>(keep_work_dirs_)) {
-        fs::remove_all(dirs.front(), ec);
-        dirs.erase(dirs.begin());
-      }
-    } catch (const fs::filesystem_error &) {
-      // 清理失败不影响主流程
-    }
   }
 
   using Image = sensor_msgs::msg::Image;
@@ -455,9 +466,15 @@ private:
   uint64_t sequence_ = 0;
 
   std::string target_frame_, conda_python_, predict_script_, weights_, work_root_;
+  std::string startup_log_path_;
   double min_interval_ = 5.0, sync_slop_ = 0.03;
-  double preferred_tilt_deg_ = 25.0;
+  double preferred_tilt_deg_ = 25.0, request_timeout_ = 60.0;
   int min_pixels_ = 50, keep_work_dirs_ = 2, top_k_ = 5;
+  // 目录号与请求 seed（sequence_）分开；下一次探测的目录号与本次运行拥有的目录列表。
+  int64_t next_dir_index_ = 0;
+  std::deque<fs::path> owned_dirs_;
+  static constexpr int kMaxDirProbes = 10000;
+  std::unique_ptr<GraspnetWorker> inference_worker_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr debug_poses_pub_;

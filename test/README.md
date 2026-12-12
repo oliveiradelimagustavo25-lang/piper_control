@@ -141,3 +141,15 @@ python3 test/probes/check_planning_scene.py --recovery
 实际模型评估使用 `python3 test/graspnet_eval.py`，依赖、模型和输入快照准备见
 [GraspNet 工具说明](../tools/graspnet/README.md)。v2 报告将 NMS 后和宽度过滤后分开，
 不能将旧报告的去重/过滤指标与 v2 直接混用。
+
+`python3 test/probes/check_graspnet_worker.py` 用替身评测检查 `predict.py --serve` 的行协议：
+id 回传、畸形请求/缺日志路径/非法参数的恢复、模型持有者只构造一次、每请求日志重定向
+（协议端只出现回复行）、含空格路径、推理异常退出码；另用假 torch 验证真实 `Evaluator`
+的 `load_model` 只调用一次、每请求按自己的 seed 重置、warmup 只执行一次。最后一个用例在
+临时目录用 `g++ -std=c++17 -pthread -Wall -Wextra -Werror` 直接编译真实监管器
+`tools/graspnet/runtime/graspnet_worker.cpp` 与 `test/probes/fixtures/check_graspnet_worker.cpp`
+后运行，不经过 colcon 构建或安装树（本包不再安装测试可执行文件）。它用替身子进程检查
+惰性启动、进程复用、每请求新目录、预存输出拒绝、启动日志截断、超时、取消、崩溃、断管、
+畸形/错位/重复/超长回复、缺输出文件、exec 失败与析构回收，以及请求目录分配（跳过已有
+目录与同名文件、不删除、耗尽时报错）。全部不加载模型，不需要 ROS/GPU。
+常驻模式的固定输入对照与整轮耗时结论见 [GraspNet 工具说明](../tools/graspnet/README.md#常驻-serve-模式ros-在线链路)。

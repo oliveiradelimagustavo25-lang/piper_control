@@ -26,8 +26,11 @@ src/
     launch/perception.launch.py   # 颜色检测与深度定位
   my_robot_interface/
   my_robot_perception/
+    src/                      # 仅感知节点；GraspNet 进程监管代码在 tools/graspnet/runtime/
   my_robot_planner/
   my_robot_commander/
+    src/pick_place_executor.cpp  # 执行节点
+    lib/                      # motion_controller、pick_place_scene 共享库实现
   my_robot_moveit_pkg/
     config/moveit.rviz        # MoveIt RViz 唯一配置
     launch/moveit_rviz.launch.py
@@ -44,6 +47,7 @@ script/
 tools/
   graspnet/                   # GraspNet 推理工具（conda 环境运行，非 ROS 包）
     scripts/predict.py        # 点云 → 抓取候选
+    runtime/                  # 常驻子进程监管器（C++，被感知包私有静态库编译，不单独构建/安装）
     models/artifacts/         # 权重（.gitignore 排除，需自行下载）
     third_party/              # 上游 graspnet-baseline（非商业许可，见下方声明）
 
@@ -177,6 +181,8 @@ ros2 action send_goal --feedback /manipulation/move_to_named \
 
 - 候选在线且新鲜（≤20 s、位移≤20 mm）→ 执行器依次检查候选；可信方形顶面方向可用且启用几何排序时，优先考虑侧面对齐与偏心，否则沿候选输入顺序检查。跳过明确属于其他物体的候选，并检查倾角、偏心、开口、抓取侧及放置侧 IK；
 - 候选缺席、过期或全部不合格 → 自动回退传统深度链路（固定向下抓取），无模式开关、无切换代码。
+
+推理由一个常驻 `predict.py --serve` 子进程串行完成，模型在每个进程的首个请求加载。单请求超时（参数 `request_timeout`，默认 60 s）、崩溃或断管时回收子进程，下一个请求重新冷启动。失败请求不发布新候选；规划器仍按原时效和位移条件检查缓存，没有可用候选才走传统保底。每请求日志在 `work_root/<目录>/predict.log`，启动日志 `work_root/predict.log` 每次启动截断；发布器只使用本次新建的空目录，旧结果不会被当成当前候选。协议与候选一致性证据见 [GraspNet 工具说明](tools/graspnet/README.md)。
 
 ```bash
 # 默认：top-5 候选、5 s 推理间隔
