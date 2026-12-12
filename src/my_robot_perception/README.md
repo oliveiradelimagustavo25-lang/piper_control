@@ -4,6 +4,11 @@
 `depth_localizer` 使用类别区域、对齐深度、CameraInfo 和 TF 定位；`aruco_detector` 独立处理标记板。
 YOLO 节点留在本 ROS 包，训练、导出及不依赖 ROS 的推理库在 [tools/yolo](../../tools/yolo/README.md)，分别构建和安装。
 
+`grasp_candidate_publisher` 的常驻子进程监管器同样不依赖 ROS，源码在
+[tools/graspnet/runtime](../../tools/graspnet/README.md)。那个目录不是 ROS 包：本包
+`CMakeLists.txt` 用相对路径显式编译它的 `graspnet_worker.cpp`/`.hpp` 成私有静态库，
+不导出、不安装，编译不需要 Python、模型或 GPU。
+
 ## 检测器选择
 
 默认保持 CV，不要求 ONNX Runtime 或模型文件。可在总配置 `config/mujoco_launch.yaml` 设置

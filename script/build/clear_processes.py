@@ -56,7 +56,9 @@ def classify(args, cwd, root):
     executable = Path(args[0])
     path = Path(os.path.abspath(cwd / executable))
     if (path == root / 'tools/graspnet/scripts/predict.py' and
-            all(flag in args[1:] for flag in ('--input', '--out', '--proposals'))):
+            ('--serve' in args[1:] or
+             all(flag in args[1:] for flag in ('--input', '--out', '--proposals')))):
+        # --serve 是 grasp_candidate_publisher 监管的常驻推理进程；其余形式是离线 CLI。
         return ('inference_shell' if shell else 'inference'), True
     if shell:
         return None, False

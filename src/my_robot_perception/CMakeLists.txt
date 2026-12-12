@@ -50,14 +50,25 @@ ament_target_dependencies(depth_localizer
 target_include_directories(depth_localizer PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(depth_localizer ${OpenCV_LIBS} object_catalog)
 
-# GraspNet 候选发布：消费观测链，spawn tools/graspnet/scripts/predict.py（conda 环境）。
-# 不链接任何 graspnet 库（进程边界），因此无需 BUILD 开关。
+# GraspNet 候选发布：消费观测链，监管 tools/graspnet/scripts/predict.py 的常驻子进程
+# （conda 环境）。不链接任何 graspnet 库（进程边界），因此无需 BUILD 开关。
+# 监管器是纯 POSIX C++（编译不需要 Python、模型或 GPU），源码随外部工具放在
+# tools/graspnet/runtime/：该目录被 tools/COLCON_IGNORE 排除出 colcon，自身不是 ROS 包，
+# 也没有独立的构建/安装规则。这里按相对路径显式编译它的两个文件成本包私有静态库，
+# 不导出、不安装。
+set(GRASPNET_RUNTIME_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/graspnet/runtime")
+add_library(graspnet_worker STATIC
+  ${GRASPNET_RUNTIME_SOURCE_DIR}/graspnet_worker.cpp
+  ${GRASPNET_RUNTIME_SOURCE_DIR}/graspnet_worker.hpp)
+target_compile_features(graspnet_worker PRIVATE cxx_std_17)
+target_include_directories(graspnet_worker PUBLIC ${GRASPNET_RUNTIME_SOURCE_DIR})
+
 add_executable(grasp_candidate_publisher src/grasp_candidate_publisher.cpp)
 target_compile_features(grasp_candidate_publisher PRIVATE cxx_std_17)
 ament_target_dependencies(grasp_candidate_publisher
   rclcpp sensor_msgs geometry_msgs my_robot_interface cv_bridge tf2 tf2_ros tf2_geometry_msgs)
 target_include_directories(grasp_candidate_publisher PRIVATE ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(grasp_candidate_publisher ${OpenCV_LIBS})
+target_link_libraries(grasp_candidate_publisher graspnet_worker ${OpenCV_LIBS})
 
 # The normal CV build has no dependency on the external YOLO SDK.
 option(BUILD_YOLO "Build the ROS adapter for the installed yolo_tools SDK" OFF)
@@ -80,6 +91,9 @@ install(TARGETS color_detector aruco_detector depth_localizer grasp_candidate_pu
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  # 监管器的无 GPU 检查不用本文件的构建目标：test/probes/check_graspnet_worker.py 用 g++
+  # 直接编译 tools/graspnet/runtime/graspnet_worker.cpp 与 fixtures，避免把测试可执行文件
+  # 安装到本包。
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

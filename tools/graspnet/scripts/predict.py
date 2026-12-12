@@ -3,6 +3,12 @@
 
 Attribution is a position-based proxy, not a grasp success or Piper TCP check.
 Sampling is seeded per item; CUDA extensions may still be nondeterministic.
+
+两个入口共用同一评测路径（validate_params + evaluate）：
+- CLI（--input/--out/--proposals）：一个 manifest 一次调用，进程退出即释放模型。
+- --serve：常驻进程，stdin 逐行 JSON 请求、stdout 逐行文本回复，模型只加载一次后串行复用。
+  回复走启动时 dup 出的协议描述符，之后 fd1 指向 stderr，本脚本和第三方库的 stdout
+  输出都只进日志，不会污染协议。
 """
 import argparse
 import hashlib
@@ -11,6 +17,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import traceback
 
 import numpy as np
 from PIL import Image
@@ -147,6 +154,53 @@ def online_proposals(arrays, matrix, targets, params, top_k, group_type):
     return result
 
 
+class Evaluator:
+    """模型的一次性加载与串行复用。
+
+    CLI 进程内只评测一个 manifest，`model()` 只调用一次；serve 进程跨请求复用同一个 net。
+    每个请求开始都按 CLI 启动时的同一位置重置 torch CPU/CUDA RNG：在线推理路径上没有
+    随机采样消费者（见 check_graspnet_worker.py 与 README 的 RNG 说明），重置是防御性对齐。
+    """
+
+    def __init__(self, weights):
+        self.weights = Path(weights)
+        self.state = None
+        self.weights_sha256 = None   # 实际加载文件的指纹，只读一次
+        self.load_ms = 0.0
+        self.warmup_ms = 0.0
+        self.warmed = False
+
+    def model(self, seed):
+        self.load_ms, self.warmup_ms = 0.0, 0.0
+        if self.state is None:
+            # 指纹对应本次真正加载的文件；之后权重文件被替换也不改已载入模型的身份。
+            self.weights_sha256 = sha256(self.weights)
+            started = time.perf_counter()
+            self.state = load_model(self.weights, seed)
+            self.load_ms = (time.perf_counter()-started)*1000
+            return self.state
+        torch = self.state[0]
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        return self.state
+
+    def warm(self, net, pc):
+        """首个成功点云上的两次预热前向；每个进程只执行一次。
+
+        与 CLI 的 `warmed` 标志一致：生命周期从“进程内首个 item”变成“worker 进程首个请求”。
+        """
+        if self.warmed:
+            return
+        torch = self.state[0]
+        started = time.perf_counter()
+        with torch.no_grad():
+            for _ in range(2):
+                net({'point_clouds': pc})
+        torch.cuda.synchronize()
+        self.warmed = True
+        self.warmup_ms = (time.perf_counter()-started)*1000
+
+
 def load_model(weights, seed):
     # Heavy dependencies stay out of reporting and CPU regression checks.
     import torch
@@ -167,40 +221,49 @@ def load_model(weights, seed):
     return torch, net, pred_decode, GraspGroup, ModelFreeCollisionDetector, checkpoint
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input', required=True)
-    parser.add_argument('--out', required=True)
-    parser.add_argument('--proposals', default='',
-                        help='行式候选输出（ITEM/BEST，供 ROS 节点零依赖解析）；'
-                             '姿态取 after_nms 阶段，参考点语义同 meta 说明')
-    parser.add_argument('--weights', default=str(BASE/'models/artifacts/checkpoint-rs.tar'))
-    parser.add_argument('--top-k', type=int, default=1, dest='top_k',
-                       help='每个目标输出前 K 个归属候选（BEST 行）；ROS 节点用它做候选内选择')
-    args = parser.parse_args()
-    if not Path(args.weights).is_file():
-        parser.error('Weights missing; see tools/graspnet/models/README.md or pass --weights')
-    manifest = json.loads(Path(args.input).read_text())
-    params, items = manifest['params'], manifest['items']
+def validate_params(params, top_k):
+    """CLI 与 serve 共用的 manifest 参数校验；不合法时抛 ValueError。"""
+    if not isinstance(params, dict):
+        raise ValueError('manifest params must be an object')
+    required = ('seed', 'sample_mode', 'n_points', 'voxel_m', 'collision_voxel', 'width_max')
+    missing = [key for key in required if key not in params]
+    if missing:
+        raise ValueError('manifest params missing: ' + ', '.join(missing))
     if 'preferred_tilt_deg' in params and not 0 < params['preferred_tilt_deg'] < 90:
-        parser.error('preferred_tilt_deg must be between 0 and 90')
+        raise ValueError('preferred_tilt_deg must be between 0 and 90')
     if params['sample_mode'] not in ('scene_random', 'masked_random', 'masked_voxel'):
-        parser.error('Unknown sample_mode')
+        raise ValueError('Unknown sample_mode')
     if (params['n_points'] < 1 or params['voxel_m'] <= 0 or params['collision_voxel'] <= 0 or
             params['width_max'] <= 0 or params.get('collision_points_max', 80000) < 1):
-        parser.error('Point counts, voxel sizes and width limit must be positive')
-    torch, net, decode, group_type, detector, checkpoint = load_model(args.weights, params['seed'])
-    output = Path(args.out).resolve()
+        raise ValueError('Point counts, voxel sizes and width limit must be positive')
+    if top_k < 1:
+        raise ValueError('top_k must be at least 1')
+
+
+def evaluate(manifest, evaluator, output_path, proposals_path, top_k):
+    """执行一份 manifest 并落盘，返回 (results, timings_ms)。
+
+    模型由 evaluator 持有：CLI 进程内用一次，serve 进程内跨请求复用。样例生成、碰撞、
+    NMS、宽度过滤、TOP_K、候选精度和 results/candidates/proposals 布局都与原 CLI 相同。
+    """
+    params, items = manifest['params'], manifest['items']
+    validate_params(params, top_k)
+    torch, net, decode, group_type, detector, checkpoint = evaluator.model(params['seed'])
+    output = Path(output_path).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     arrays_dir = output.parent/'candidates'
     arrays_dir.mkdir(exist_ok=True)
     meta = dict(schema_version=2, evaluation_scope='class_mask',
                 reference_frame_semantics='model grasp reference, NOT calibrated Piper TCP',
-                weights=str(Path(args.weights).resolve()), weights_sha256=sha256(args.weights),
+                weights=str(evaluator.weights.resolve()),
+                weights_sha256=evaluator.weights_sha256,
                 epoch=int(checkpoint.get('epoch', -1)), torch=torch.__version__,
                 numpy=np.__version__, params=params, n_items=len(items),
+                # CLI 兼容字段：首个成功点云上的预热前向次数。serve 模式下每进程只执行一次，
+                # 实际耗时用 perf_counter 包住这 2 次前向加 torch.cuda.synchronize() 计入
+                # 回复的 warmup_ms（只在该请求非零）。
                 warmup_forwards=2, stages=list(STAGES))
-    results, warmed = [], False
+    results = []
 
     def save():
         output.write_text(json.dumps(dict(meta=meta, results=results), indent=1, allow_nan=False))
@@ -240,12 +303,7 @@ def main():
             continue
         cloud_ms = (time.perf_counter()-t0)*1000
         pc = torch.from_numpy(points[None]).cuda()
-        if not warmed:
-            with torch.no_grad():
-                for _ in range(2):
-                    net({'point_clouds': pc})
-            torch.cuda.synchronize()
-            warmed = True
+        evaluator.warm(net, pc)
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         with torch.no_grad():
@@ -261,12 +319,12 @@ def main():
             scene = full[rng_cloud.choice(len(full), count, replace=False)]
         arrays = postprocess(group, scene, params, detector)
         stages = {stage: evaluate_stage(arrays[stage], matrix, item['targets'],
-                                       params.get('attrib_tol_m', .02), args.top_k)
+                                       params.get('attrib_tol_m', .02), top_k)
                   for stage in STAGES}
         online = {}
         if 'preferred_tilt_deg' in params:
             online['online_proposals'] = online_proposals(
-                arrays, matrix, item['targets'], params, args.top_k, group_type)
+                arrays, matrix, item['targets'], params, top_k, group_type)
         post_ms = (time.perf_counter()-t0)*1000
         array_path = arrays_dir/f'{index:05d}.npz'
         # Preserve every candidate at native precision, full rotations and source transform.
@@ -282,7 +340,7 @@ def main():
         save()
         print(f'{index+1}/{len(items)} {item["id"]}: '
               f'NMS={len(arrays["after_nms"])} width={len(arrays["width_filtered"])}', flush=True)
-    if args.proposals:
+    if proposals_path:
         lines = []
         for index, item in enumerate(items):
             result = results[index]
@@ -297,11 +355,108 @@ def main():
                                  index, entry['body'], entry['rank'],
                                  p[0], p[1], p[2], q[0], q[1], q[2], q[3],
                                  entry['width'], entry['score']))
-        Path(args.proposals).write_text('\n'.join(lines) + '\n')
+        Path(proposals_path).write_text('\n'.join(lines) + '\n')
         best = sum(1 for line in lines if line.startswith('BEST '))
-        print(f'wrote {args.proposals}: {best} proposals', flush=True)
+        print(f'wrote {proposals_path}: {best} proposals', flush=True)
     print(f'wrote {output}: {len(results)} items', flush=True)
+    return results, dict(load_ms=evaluator.load_ms, warmup_ms=evaluator.warmup_ms)
+
+
+def one_line(text, limit=400):
+    """把异常压成单行，避免换行或超长文本破坏行协议。"""
+    return ' '.join(str(text).split())[:limit] or 'unknown error'
+
+
+def redirect_log(path):
+    """把本次请求的 stdout/stderr 切到每请求日志；协议描述符不受影响。
+
+    父进程只把启动期的 stderr 指向一个每次启动都截断的启动日志，单个文件不会无限增长；
+    每请求日志随请求目录由父进程的 keep 机制回收，崩溃堆栈也留在对应目录里。
+    """
+    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.dup2(handle, 2)
+    os.dup2(handle, 1)
+    os.close(handle)
+
+
+def serve(evaluator, top_k):
+    """常驻模式：stdin 逐行 JSON 请求，stdout 逐行回复；模型加载一次后串行复用。
+
+    推理异常可能污染 CUDA 上下文，回复 ERR 后退出，由父进程重建进程；请求或输入文件
+    损坏只回复 ERR 并继续复用现有模型。父进程关闭协议端时读到 EOF 正常退出。
+    """
+    sys.stdout.flush()
+    protocol = os.fdopen(os.dup(sys.stdout.fileno()), 'w', encoding='utf-8', buffering=1)
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    print('serve: waiting for requests; model loads on the first one', file=sys.stderr, flush=True)
+    for raw in sys.stdin:
+        started = time.perf_counter()
+        request_id, reply, fatal = -1, '', False
+        try:
+            request = json.loads(raw)
+            request_id = int(request['id'])
+            manifest = json.loads(Path(request['input']).read_text())
+            output, proposals = request['out'], request['proposals']
+            validate_params(manifest['params'], top_k)
+            redirect_log(request['log'])
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            reply = f'ERR id={request_id} detail=bad request: {one_line(error)}'
+        else:
+            try:
+                results, timings = evaluate(manifest, evaluator, output, proposals, top_k)
+            except Exception as error:
+                traceback.print_exc()
+                reply = f'ERR id={request_id} detail={one_line(error)}'
+                fatal = True
+            else:
+                item_errors = sum(1 for item in results if 'error' in item)
+                reply = (f'OK id={request_id} items={len(results)} errors={item_errors} '
+                         f'elapsed_ms={(time.perf_counter()-started)*1000:.1f} '
+                         f'load_ms={timings["load_ms"]:.1f} '
+                         f'warmup_ms={timings["warmup_ms"]:.1f}')
+        try:
+            protocol.write(reply + '\n')
+            protocol.flush()
+        except OSError:   # 父进程已关闭协议端：无需继续
+            return 0
+        if fatal:
+            return 1
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input', help='manifest JSON；serve 模式从请求字段读取')
+    parser.add_argument('--out', help='results.json 路径；serve 模式从请求字段读取')
+    parser.add_argument('--proposals', default='',
+                        help='行式候选输出（ITEM/BEST，供 ROS 节点零依赖解析）；'
+                             '姿态取 after_nms 阶段，参考点语义同 meta 说明')
+    parser.add_argument('--weights', default=str(BASE/'models/artifacts/checkpoint-rs.tar'))
+    parser.add_argument('--top-k', type=int, default=1, dest='top_k',
+                       help='每个目标输出前 K 个归属候选（BEST 行）；ROS 节点用它做候选内选择')
+    parser.add_argument('--serve', action='store_true',
+                        help='常驻服务：stdin 逐行 JSON 请求、stdout 逐行文本回复；'
+                             '模型只加载一次并串行复用（ROS 在线节点）')
+    args = parser.parse_args()
+    if not Path(args.weights).is_file():
+        parser.error('Weights missing; see tools/graspnet/models/README.md or pass --weights')
+    if args.top_k < 1:
+        parser.error('--top-k must be at least 1')
+    if args.serve:
+        if args.input or args.out:
+            parser.error('--serve reads paths from stdin requests; drop --input/--out')
+        return serve(Evaluator(args.weights), args.top_k)
+    if not args.input or not args.out:
+        parser.error('--input and --out are required unless --serve')
+    manifest = json.loads(Path(args.input).read_text())
+    try:
+        evaluate(manifest, Evaluator(args.weights), args.out, args.proposals, args.top_k)
+    except ValueError as error:
+        parser.error(str(error))
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

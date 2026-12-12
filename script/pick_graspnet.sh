@@ -85,6 +85,12 @@ for argument in "$@"; do
         *) launch_extra+=("$argument") ;;
     esac
 done
+# top_k 必须是正整数：旧行为把非法值静默当 1，现在在启动前就报错。
+if ! [[ $top_k =~ ^[1-9][0-9]*$ ]]; then
+    echo "top_k 必须是正整数: $top_k" >&2
+    exit 2
+fi
+
 launch_without_candidates() {
     default_launch[2]=grasp_candidate_first_wait:=0.0
     exec "$root/script/pick_three_colors.sh" "${passthrough[@]}" -- "${default_launch[@]}" "${launch_extra[@]}"
@@ -162,7 +168,11 @@ if ! kill -0 "$sim_pid" 2>/dev/null; then
     exit 1
 fi
 
-ros2 run my_robot_perception grasp_candidate_publisher --ros-args \
+# $! 必须是真实节点 PID：`ros2 run` 只是 Popen 包装器，Humble 的 run_executable 在
+# KeyboardInterrupt 时只等待不转发信号，cleanup 的 SIGINT 送不到节点，会让节点（及其常驻
+# CUDA 推理子进程）继续跑。因此直接执行安装目录里的可执行文件，参数与保底语义不变。
+publisher_bin="$(ros2 pkg prefix my_robot_perception)/lib/my_robot_perception/grasp_candidate_publisher"
+"$publisher_bin" --ros-args \
     -p "conda_python:=$conda_python" \
     -p "predict_script:=$predict_script" \
     -p "weights:=$weights" \

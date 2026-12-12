@@ -23,12 +23,19 @@ class ClearSelectionCheck(unittest.TestCase):
         self.assertEqual(clear.classify(
             ['/usr/bin/python3', '/opt/ros/humble/bin/ros2', 'run',
              'my_robot_perception', 'grasp_candidate_publisher'], ROOT, ROOT), ('runner', False))
+        # pick_graspnet.sh 直接执行节点可执行文件（不经 ros2 run），必须仍识别为受管节点。
+        self.assertEqual(clear.classify(
+            [str(installed / 'grasp_candidate_publisher'), '--ros-args', '-p', 'top_k:=5'],
+            outside, ROOT), ('node', True))
         predict = ROOT / 'tools/graspnet/scripts/predict.py'
         command = f'"/conda/bin/python" "{predict}" --input req.json --out result.json --proposals poses.txt'
         self.assertEqual(clear.classify(['/bin/sh', '-c', command + ' > predict.log 2>&1'],
                                         outside, ROOT), ('inference_shell', True))
         self.assertEqual(clear.classify(['/conda/bin/python', str(predict), '--input', 'offline.json'],
                                         ROOT, ROOT), (None, False))
+        self.assertEqual(clear.classify(
+            ['/conda/bin/python', str(predict), '--serve', '--weights', 'w.tar', '--top-k', '5'],
+            outside, ROOT), ('inference', True))
         chain = [process(10, 1, 'runner', True), process(11, 10),
                  process(12, 11, 'inference_shell'), process(13, 12, 'inference'),
                  process(14, 12, 'inference', domain=228)]
