@@ -4,7 +4,7 @@
 std_msgs/Header header              # stamp = 候选对应观测帧的时间（新鲜度判据），非发布时间
 string object_id                    # 与 /perception/objects 的 object_id 同源，不做第二次关联
 geometry_msgs/PoseStamped tcp_pose  # 当前 publisher 输出模型参考点（base_link），尚未标定为 Piper 夹持中心；
-                                    # 执行器按接近轴和 candidate_depth_offset 转换到夹持中心。
+                                    # 执行器用接近轴、物体包络和场景检查估算夹持中心。
                                     # 姿态 = 抓取坐标系：+z 为接近轴（手腕→指尖），
                                     # +x 为开合轴，+y 由右手系确定
 float64 width                       # 候选开口，m；仅作为开合指令输入与限位过滤，

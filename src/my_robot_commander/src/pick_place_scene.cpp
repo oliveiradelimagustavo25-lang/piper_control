@@ -64,6 +64,14 @@ bool containsCenter(const moveit_msgs::msg::CollisionObject & shape, const geome
          std::abs(p.z()) < d[Primitive::CYLINDER_HEIGHT] / 2;
 }
 
+constexpr uint32_t geometrySceneComponents()
+{
+  using Components = moveit_msgs::msg::PlanningSceneComponents;
+  return Components::ROBOT_STATE | Components::ROBOT_STATE_ATTACHED_OBJECTS |
+         Components::WORLD_OBJECT_GEOMETRY | Components::OCTOMAP | Components::TRANSFORMS |
+         Components::ALLOWED_COLLISION_MATRIX | Components::LINK_PADDING_AND_SCALING;
+}
+
 moveit_msgs::msg::PlanningScene diff()
 {
   moveit_msgs::msg::PlanningScene result;
@@ -107,16 +115,17 @@ PickPlaceScene::PickPlaceScene(
   apply(update);
 }
 
-moveit_msgs::msg::PlanningScene PickPlaceScene::snapshot(uint32_t components)
+moveit_msgs::msg::PlanningScene PickPlaceScene::snapshot(
+  uint32_t components, std::chrono::milliseconds timeout)
 {
-  using namespace std::chrono_literals;
-  if (!get_scene_->wait_for_service(5s)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  if (!get_scene_->wait_for_service(timeout)) {
     throw std::runtime_error("MoveIt planning scene service unavailable");
   }
   auto request = std::make_shared<moveit_msgs::srv::GetPlanningScene::Request>();
   request->components.components = components;
   auto result = get_scene_->async_send_request(request);
-  if (result.wait_for(5s) != std::future_status::ready) {
+  if (result.wait_until(deadline) != std::future_status::ready) {
     get_scene_->remove_pending_request(result);
     throw std::runtime_error("Planning scene query timed out");
   }
@@ -129,13 +138,39 @@ moveit_msgs::msg::AllowedCollisionMatrix PickPlaceScene::collisionMatrix()
          .allowed_collision_matrix;
 }
 
+std::optional<moveit_msgs::msg::PlanningScene> PickPlaceScene::carryingScene()
+{
+  if (held_id_.empty()) {return std::nullopt;}
+  try {
+    // Compensation is optional; do not spend seconds waiting for a scene while holding.
+    auto scene = snapshot(geometrySceneComponents(), std::chrono::milliseconds(200));
+    const auto & attached = scene.robot_state.attached_collision_objects;
+    const auto & world = scene.world.collision_objects;
+    const auto held = [&](const auto & item) {return item.id == held_id_;};
+    const auto is_attached = [&](const auto & item) {return held(item.object);};
+    if (scene.is_diff || scene.robot_state.is_diff ||
+      std::count_if(attached.begin(), attached.end(), is_attached) != 1 ||
+      std::find_if(attached.begin(), attached.end(), is_attached)->link_name != tool_link_ ||
+      std::any_of(world.begin(), world.end(), held))
+    {
+      return std::nullopt;
+    }
+    return scene;
+  } catch (const std::exception & error) {
+    RCLCPP_WARN(node_->get_logger(), "Carrying scene unavailable: %s", error.what());
+    return std::nullopt;
+  }
+}
+
 moveit_msgs::msg::PlanningScene PickPlaceScene::placementScene(
   const geometry_msgs::msg::PoseStamped & object_pose)
 {
-  using Components = moveit_msgs::msg::PlanningSceneComponents;
-  auto scene = snapshot(Components::ROBOT_STATE | Components::ROBOT_STATE_ATTACHED_OBJECTS |
-    Components::WORLD_OBJECT_GEOMETRY | Components::OCTOMAP | Components::TRANSFORMS |
-    Components::ALLOWED_COLLISION_MATRIX | Components::LINK_PADDING_AND_SCALING);
+  return placementScene(snapshot(geometrySceneComponents()), object_pose);
+}
+
+moveit_msgs::msg::PlanningScene PickPlaceScene::placementScene(
+  moveit_msgs::msg::PlanningScene scene, const geometry_msgs::msg::PoseStamped & object_pose) const
+{
   // Model release with the target at its placement pose, not also attached to the hand.
   // This is a local hypothetical snapshot: the live carrying attachment and every other
   // attached/world object must remain unchanged.

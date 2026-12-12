@@ -10,6 +10,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <moveit_msgs/msg/planning_scene.hpp>
 
+#include "my_robot_commander/motion_result.hpp"
+
 namespace my_robot_commander
 {
 
@@ -20,7 +22,7 @@ class MotionController
 public:
   // canReleaseAt 的区分结果：IK 未求出与松爪空间受阻需要不同的候选策略。
   enum class ReleaseCheck { OK, IK_FAILED, BLOCKED };
-  enum class MotionResult { SUCCEEDED, NOT_EXECUTED, EXECUTION_UNCONFIRMED };
+  using MotionResult = my_robot_commander::MotionResult;
 
   struct Options
   {
@@ -45,15 +47,22 @@ public:
   MotionController & operator=(const MotionController &) = delete;
 
   bool canReachPose(const geometry_msgs::msg::PoseStamped & pose);  // IK 粗查，不保证路径可行。
-  // 在场景快照中求放置位 IK，并检查夹爪从夹持到释放的采样状态；不执行运动。
+  // Check a transfer goal with the current gripper, attachments, and obstacles; not a path check.
+  bool canReachPoseInScene(const geometry_msgs::msg::PoseStamped & pose,
+    const moveit_msgs::msg::PlanningScene & scene);
+  // 在场景快照中求 IK、检查夹爪开合采样状态；可要求夹爪距非允许碰撞的世界几何有额外净空。
   ReleaseCheck canReleaseAt(const geometry_msgs::msg::PoseStamped & pose,
     const std::vector<double> & closed, const std::vector<double> & released,
-    const moveit_msgs::msg::PlanningScene & scene);
+    const moveit_msgs::msg::PlanningScene & scene, double world_clearance = 0.0);
   bool moveToNamedTarget(const std::string & name);
   bool moveToJoints(const std::vector<double> & joints);
   bool moveToPose(const geometry_msgs::msg::PoseStamped & pose, bool cartesian = false);
   bool moveToPose(
     const std::array<double, 3> & position, const std::array<double, 3> & rpy,
+    bool cartesian = false);
+  // 与 moveToPose 相同的运动，但区分未下发与已下发却执行不确认。只有 NOT_EXECUTED 可以
+  // 安全改用另一种规划方式；EXECUTION_UNCONFIRMED 时机械臂可能已离开原姿态，不得自动重发。
+  MotionResult moveToPoseResult(const geometry_msgs::msg::PoseStamped & pose,
     bool cartesian = false);
   bool moveGripperToNamedTarget(const std::string & name);
   bool moveGripperToJoints(const std::vector<double> & joints);

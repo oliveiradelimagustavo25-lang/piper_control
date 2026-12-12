@@ -199,7 +199,7 @@ ros2 action send_goal --feedback /manipulation/move_to_named \
 
 候选话题 `/grasp/candidates`（`GraspCandidateArray`，按物体分组）；执行器参数见 [manipulation.yaml](src/my_robot_commander/config/manipulation.yaml) 的 `candidate_*` 段。推理工具独立于 ROS 环境运行（numpy 2.x 与 ROS 的 numpy 1.x 存在 ABI 冲突，跨环境传数据走进程边界）。
 
-当前发布器传递的是模型参考点，执行器用 `candidate_depth_offset` 估算夹持中心并预检。若视觉确认有可信的方块顶面，执行器用候选开合轴选择一组相对侧面，改为竖直居中的抓取目标，深度复用已有 `grasp_offset` 标定；日志 `square side refinement=yes` 区分这种几何修正。其他候选沿用模型的姿态和偏移。两种目标都要通过 IK 和碰撞检查，不能把模型参考点或 MoveIt 附着当作已验证的实际接触。
+当前发布器传递模型参考点。普通候选保留姿态，取接近轴穿过可夹包络的有效线段的 60%（`candidate_depth_fraction`）；几何或预检不通过时尝试原 `candidate_depth_offset`（5 mm）。可信直立方块用候选开合轴选侧面、竖直居中，从顶面进入高度的 60%；不通过就保持同一对侧面与竖直姿态，从同一顶面试 5 mm。可信方块的两个深度都检查抓取和放置状态的 4 mm 夹爪净空、IK 和碰撞；无法确认顶面几何和场景时保留原候选处理。日志 `depth_source=trusted_chord/trusted_configured` 区分比例与固定顶面入深。没有可执行候选仍走传统向下抓取。实际路径继续由 MoveIt 检查，规划场景不等于物理夹持证据。
 抓取侧 IK 是基于当前状态种子的粗筛，单次未解出不代表目标绝对不可达；通过粗筛也不代表已通过路径碰撞检查或物理抓取验证。
 候选筛选还会在放置场景快照中检查松爪空间，若受阻则继续尝试后续候选；选定后执行器仍会在动作前复核。该检查不代表带载退出与搬运路径已经通过碰撞预检。
 

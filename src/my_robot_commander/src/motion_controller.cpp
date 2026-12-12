@@ -62,7 +62,8 @@ struct MotionController::Impl
   }
 
   bool solvePose(moveit::core::RobotState & state,
-    const geometry_msgs::msg::PoseStamped & target)
+    const geometry_msgs::msg::PoseStamped & target,
+    const moveit::core::GroupStateValidityCallbackFn & valid = {})
   {
     const auto & q = target.pose.orientation;
     const double norm = std::hypot(std::hypot(q.x, q.y), std::hypot(q.z, q.w));
@@ -76,7 +77,7 @@ struct MotionController::Impl
       pose = state.getGlobalLinkTransform(target.header.frame_id) * pose;
     }
     const auto * group = state.getJointModelGroup(options.arm_group);
-    return group && state.setFromIK(group, pose, arm->getEndEffectorLink(), options.ik_timeout);
+    return group && state.setFromIK(group, pose, arm->getEndEffectorLink(), options.ik_timeout, valid);
   }
 
   MotionResult planAndExecute(Group & group)
@@ -124,9 +125,24 @@ bool MotionController::canReachPose(const geometry_msgs::msg::PoseStamped & targ
   return state && impl_->solvePose(*state, target);
 }
 
+bool MotionController::canReachPoseInScene(const geometry_msgs::msg::PoseStamped & target,
+  const moveit_msgs::msg::PlanningScene & scene_message)
+{
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  planning_scene::PlanningScene scene(impl_->arm->getRobotModel());
+  scene.setPlanningSceneMsg(scene_message);
+  return impl_->solvePose(scene.getCurrentStateNonConst(), target,
+    [&scene](moveit::core::RobotState * state, const moveit::core::JointModelGroup * group,
+      const double * positions) {
+      state->setJointGroupPositions(group, positions);
+      state->update();
+      return state->satisfiesBounds(group) && !scene.isStateColliding(*state);
+    });
+}
+
 MotionController::ReleaseCheck MotionController::canReleaseAt(const geometry_msgs::msg::PoseStamped & target,
   const std::vector<double> & closed, const std::vector<double> & released,
-  const moveit_msgs::msg::PlanningScene & scene_message)
+  const moveit_msgs::msg::PlanningScene & scene_message, double world_clearance)
 {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   planning_scene::PlanningScene scene(impl_->arm->getRobotModel());
@@ -135,6 +151,16 @@ MotionController::ReleaseCheck MotionController::canReleaseAt(const geometry_msg
   const auto * gripper = state.getJointModelGroup(impl_->options.gripper_group);
   if (!gripper || closed.size() != gripper->getVariableCount() ||
     released.size() != closed.size() || !impl_->solvePose(state, target)) {return ReleaseCheck::IK_FAILED;}
+  collision_detection::DistanceRequest clearance_request;
+  if (world_clearance > 0.0) {
+    if (gripper->getLinkModelNamesWithCollisionGeometry().empty() || !state.satisfiesBounds()) {
+      return ReleaseCheck::BLOCKED;
+    }
+    clearance_request.group_name = impl_->options.gripper_group;
+    clearance_request.enableGroup(state.getRobotModel());
+    clearance_request.acm = &scene.getAllowedCollisionMatrix();
+    clearance_request.distance_threshold = world_clearance;
+  }
   double distance = 0;
   for (size_t i = 0; i < closed.size(); ++i) {
     if (!std::isfinite(closed[i]) || !std::isfinite(released[i])) {return ReleaseCheck::IK_FAILED;}
@@ -150,8 +176,17 @@ MotionController::ReleaseCheck MotionController::canReleaseAt(const geometry_msg
     state.setJointGroupPositions(gripper, joints);
     state.update();
     if (!state.satisfiesBounds(gripper) || scene.isStateColliding(state)) {
-      RCLCPP_WARN(impl_->node->get_logger(), "Placement gripper release is blocked");
+      RCLCPP_WARN(impl_->node->get_logger(), "Gripper sweep is blocked");
       return ReleaseCheck::BLOCKED;
+    }
+    if (world_clearance > 0.0) {
+      collision_detection::DistanceResult clearance;
+      scene.getCollisionEnv()->distanceRobot(clearance_request, clearance, state);
+      if (clearance.collision || !(clearance.minimum_distance.distance >= world_clearance)) {
+        RCLCPP_INFO(impl_->node->get_logger(), "Gripper world clearance %.2f mm is below %.2f mm",
+          1000.0 * clearance.minimum_distance.distance, 1000.0 * world_clearance);
+        return ReleaseCheck::BLOCKED;
+      }
     }
   }
   return ReleaseCheck::OK;
@@ -201,6 +236,12 @@ bool MotionController::moveToPose(
 
 bool MotionController::moveToPose(const geometry_msgs::msg::PoseStamped & pose, bool cartesian)
 {
+  return moveToPoseResult(pose, cartesian) == MotionResult::SUCCEEDED;
+}
+
+MotionController::MotionResult MotionController::moveToPoseResult(
+  const geometry_msgs::msg::PoseStamped & pose, bool cartesian)
+{
   std::lock_guard<std::mutex> lock(impl_->mutex);
   auto target = pose;
   auto & q = target.pose.orientation;
@@ -209,16 +250,16 @@ bool MotionController::moveToPose(const geometry_msgs::msg::PoseStamped & pose, 
     !std::isfinite(norm) || norm < 1e-9)
   {
     RCLCPP_ERROR(impl_->node->get_logger(), "Invalid pose, quaternion or empty frame_id");
-    return false;
+    return MotionResult::NOT_EXECUTED;
   }
   q.x /= norm; q.y /= norm; q.z /= norm; q.w /= norm;
   auto & arm = *impl_->arm;
   arm.clearPoseTargets();
   arm.setStartStateToCurrentState();
-  bool success = false;
+  auto result = MotionResult::NOT_EXECUTED;
   if (!cartesian) {
     if (arm.setPoseTarget(target)) {
-      success = impl_->planAndExecute(arm) == MotionResult::SUCCEEDED;
+      result = impl_->planAndExecute(arm);
     } else {
       RCLCPP_ERROR(impl_->node->get_logger(), "MoveIt rejected pose target");
     }
@@ -227,23 +268,31 @@ bool MotionController::moveToPose(const geometry_msgs::msg::PoseStamped & pose, 
     if (target.header.frame_id != impl_->options.reference_frame) {
       RCLCPP_ERROR(impl_->node->get_logger(), "Cartesian target must be in %s",
         impl_->options.reference_frame.c_str());
-      return false;
+      return MotionResult::NOT_EXECUTED;
     }
     moveit_msgs::msg::RobotTrajectory trajectory;
     const double fraction = arm.computeCartesianPath(
       {target.pose}, impl_->options.cartesian_step, 0.0, trajectory, true);
-    if (fraction >= 1.0 - 1e-6 && !trajectory.joint_trajectory.points.empty()) {
-      const auto executed = arm.execute(trajectory);
-      success = executed == moveit::core::MoveItErrorCode::SUCCESS;
-      if (!success) {
-        RCLCPP_ERROR(impl_->node->get_logger(), "Cartesian execution failed: %d", executed.val);
-      }
-    } else {
+    // 插值不完整时没有任何轨迹下发，因此可以安全改用自由规划。
+    if (fraction < 1.0 - 1e-6 || trajectory.joint_trajectory.points.empty()) {
       RCLCPP_ERROR(impl_->node->get_logger(), "Cartesian path incomplete: %.1f%%", fraction * 100);
+      return MotionResult::NOT_EXECUTED;
+    }
+    try {
+      const auto executed = arm.execute(trajectory);
+      if (executed == moveit::core::MoveItErrorCode::SUCCESS) {
+        result = MotionResult::SUCCEEDED;
+      } else {
+        RCLCPP_ERROR(impl_->node->get_logger(), "Cartesian execution failed: %d", executed.val);
+        result = MotionResult::EXECUTION_UNCONFIRMED;
+      }
+    } catch (const std::exception & error) {
+      RCLCPP_ERROR(impl_->node->get_logger(), "Cartesian execution not confirmed: %s", error.what());
+      result = MotionResult::EXECUTION_UNCONFIRMED;
     }
   }
   arm.clearPoseTargets();
-  return success;
+  return result;
 }
 
 bool MotionController::moveGripperToNamedTarget(const std::string & name)

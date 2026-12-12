@@ -244,6 +244,17 @@ class SceneCheck(Node):
             raise AssertionError(f'恢复服务消息缺少 {expect_message!r}：{response.message}')
         return moved, response
 
+    def switch_arm_controller(self, activate):
+        """只切换本次仿真启用或停用的手臂控制器，夹爪控制器保持不动。"""
+        switch = self.create_client(SwitchController, '/controller_manager/switch_controller')
+        self.wait(switch.service_is_ready, 10, '控制器切换接口')
+        request = SwitchController.Request(strictness=SwitchController.Request.STRICT)
+        if activate:
+            request.activate_controllers = ['arm_controller']
+        else:
+            request.deactivate_controllers = ['arm_controller']
+        return self.call(switch, request).ok
+
     def detach(self, object_id):
         """从 MoveIt 侧外部解除附着，制造夹爪状态与场景状态不一致。"""
         request = ApplyPlanningScene.Request()
@@ -304,8 +315,8 @@ class SceneCheck(Node):
                 raise RuntimeError('无法清除候选松爪测试障碍')
         print('通过：松爪受阻候选被跳过，继续执行备选', flush=True)
 
-    def close_probe_goal(self):
-        obj = self.publish_object('close_probe_cube', 0.32, -0.08, self.dimensions[2] / 2)
+    def close_probe_goal(self, object_id='close_probe_cube'):
+        obj = self.publish_object(object_id, 0.32, -0.08, self.dimensions[2] / 2)
         goal = PickPlace.Goal(object_id=obj.object_id, class_id=obj.class_id, object_dimensions=obj.dimensions)
         goal.object_pose.header.frame_id = goal.place_pose.header.frame_id = 'base_link'
         goal.object_pose.pose = obj.pose
@@ -386,6 +397,37 @@ class SceneCheck(Node):
         moved, response = self.recover()
         assert moved and response.success, response
         print('通过：闭爪执行未确认时保留可能负载并拒绝新抓取，恢复后卸载', flush=True)
+
+    def check_cartesian_not_dispatched(self):
+        """笛卡尔下降未下发时只允许改试自由规划；两者都不可达时空载退出并可重试。"""
+        goal = self.close_probe_goal('cartesian_probe_cube')
+        # 薄板夹在预抓取点和夹持点之间，且比张开的指间距宽：指尖能停在预抓取位，
+        # 下降直线上必碰，自由规划的抓取位也同样碰撞，因此两条路径都到不了。
+        plate = CollisionObject(id='cartesian_probe_plate', operation=CollisionObject.ADD)
+        plate.header.frame_id = 'base_link'
+        shape = SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[0.06, 0.09, 0.002])
+        pose = Pose()
+        pose.position.x, pose.position.y, pose.position.z = 0.32, -0.08, 0.041
+        pose.orientation.w = 1.0
+        plate.primitives, plate.primitive_poses = [shape], [pose]
+        update = ApplyPlanningScene.Request()
+        update.scene.is_diff = update.scene.robot_state.is_diff = True
+        update.scene.world.collision_objects = [plate]
+        assert self.call(self.apply_scene, update).success, '无法添加笛卡尔测试薄板'
+        try:
+            outcome = self.action_outcome(self.pick, goal, timeout=90)
+            result = outcome.result
+            assert outcome.status == GoalStatus.STATUS_ABORTED, outcome
+            assert 'Descend to grasp failed' in result.message, result
+            assert not result.holding and not result.released and result.ready_for_next_pick, result
+            assert not self.scene().robot_state.attached_collision_objects
+        finally:
+            plate.operation = CollisionObject.REMOVE
+            update.scene.world.collision_objects = [plate]
+            assert self.call(self.apply_scene, update).success, '无法清除笛卡尔测试薄板'
+        retry = self.action(self.pick, goal, timeout=90)
+        assert retry.released and not retry.holding, retry
+        print('通过：笛卡尔未下发后只改试自由规划，仍不可达时空载退出且可重试', flush=True)
 
     def check_attachment(self, mode, reachable_candidate=False):
         obj = self.publish_object('red_cube', 0.32, -0.08, self.dimensions[2] / 2)
@@ -482,6 +524,24 @@ class SceneCheck(Node):
             self.wait(blocked.done, 10, '带载时的抓放请求')
             if blocked.result() is None or blocked.result().accepted:
                 raise AssertionError('保留负载时不应接收新的抓放请求')
+            # 命名运动同样不得把带载手臂移走；拒绝必须归还执行权，否则后续请求永久被拒。
+            named = self.named.send_goal_async(MoveToNamed.Goal(target='pose_1'))
+            self.wait(named.done, 10, '带载时的命名运动请求')
+            if named.result() is None or named.result().accepted:
+                raise AssertionError('保留负载时不应接收命名运动请求')
+            # 手臂控制器停用时，恢复路径的笛卡尔运动已下发却无法执行；
+            # 此时既不能当成功，也不能重发，必须保留负载。
+            if not self.switch_arm_controller(False):
+                raise RuntimeError('无法停用本次仿真的手臂控制器')
+            try:
+                unconfirmed_moved, unconfirmed = self.recover()
+            finally:
+                if not self.switch_arm_controller(True):
+                    raise RuntimeError('无法恢复本次仿真的手臂控制器')
+            if unconfirmed.success or 'load retained' not in unconfirmed.message:
+                raise AssertionError(f'执行未确认时恢复服务不应报告成功：{unconfirmed.message}')
+            if unconfirmed_moved:
+                raise AssertionError(f'执行未确认时不应移动手臂：{unconfirmed.message}')
             # 保留的恢复目标必须可用：搬运到放置点再松爪，而不是原地开爪。
             moved, response = self.recover()
             if not response.success or not moved:
@@ -516,6 +576,8 @@ class SceneCheck(Node):
             moved, response = self.recover()
             if moved:
                 raise AssertionError(f'恢复服务成功后仍留下可用目标：{response.message}')
+            # 拒绝带载命名运动时归还了执行权：空载后同一命名运动必须可执行。
+            self.action(self.named, MoveToNamed.Goal(target='pose_1'))
         print({'grasp': '通过：正常放置后不留恢复目标，空载调用只开爪',
                'cancel': '通过：带载取消保留可用目标，恢复服务搬运放置后清除'}
               .get(mode), flush=True)
@@ -539,6 +601,8 @@ def main():
                         help='检查闭爪规划受阻时空载退出且可以继续')
     checks.add_argument('--close-execution-failure', action='store_true',
                         help='检查闭爪执行未确认时保守保留负载')
+    checks.add_argument('--cartesian-not-dispatched', action='store_true',
+                        help='检查笛卡尔插值失败时只改试自由规划、空载退出并可重试')
     args = parser.parse_args()
     if args.reachable_candidate and not args.grasp:
         parser.error('--reachable-candidate requires --grasp')
@@ -577,6 +641,10 @@ def main():
                 node.check_close_plan_failure()
             if args.close_execution_failure:
                 node.check_close_execution_failure()
+            if args.cartesian_not_dispatched:
+                node.check_cartesian_not_dispatched()
+                assert 'Cartesian motion was not dispatched; retrying with free planning' \
+                    in log_path.read_text(), '笛卡尔未下发时未改试自由规划'
             if args.candidate_release:
                 node.check_candidate_release()
                 log_text = log_path.read_text()

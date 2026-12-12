@@ -95,7 +95,13 @@ python3 test/probes/check_robot_control.py --viewer
 
 候选选择与降级可使用 `python3 test/probes/check_planning_scene.py --grasp` 验证：错误物体和高空候选依次被拒绝，执行器应回退传统抓取。加上 `--reachable-candidate` 则验证错物体候选被拒后仍能选择后续可达候选。这两项检查 MoveIt 场景与动作流程；物体是否真正夹住仍需要物理或视觉核验。
 
+`python3 test/probes/check_held_offset.py` 不启动 ROS，直接编译验证生产代码中的比例抓深、抓取横向修正和放置偏移补偿。比例抓深覆盖三种厚度、斜入侧出、无有效交点，以及可信顶面 60%、5 mm 和越界拒绝。实测看 `Using grasp candidate` 的 `depth_source`：普通候选 `chord` / `configured`，可信侧面 `trusted_chord` / `trusted_configured`。没有可信侧面时，横向修正只沿垂直于水平开合轴的方向，保留所选抓取高度和开合方向偏移。传统回退不变。
+
+放置偏移补偿先用抬升阶段的两帧缓存和各自采集时刻的腕部 TF 确认物体随夹爪抬升。稳定的工具系偏移本身不代表已抬起；观测不确定则跳过补偿，不等待新帧，也不改变转运、放置核验或带载恢复的动作流程。补偿还须通过实际带载场景中的转运目标 IK 和假想落位场景中的松爪检查；任一项未确认则保留原转运、放置和恢复目标。`Cached held offset` 日志中的 `lift` 和 `status` 区分抬升证据及补偿结果。IK 只检查目标状态，实际路径仍由 MoveIt 规划。
+
 `python3 test/probes/check_planning_scene.py --candidate-release` 构造一个只挡住第一候选松爪路径的障碍，验证该候选被拒后继续采用第二候选，并在测试结束移除障碍。它检查放置时的松爪空间，不检查抓取后带载退出路径。
+
+`python3 test/probes/check_motion_followup.py` 不启动 ROS，直接编译生产头文件 `motion_result.hpp` 并核对运动失败后的处理策略：只有 `NOT_EXECUTED` 且取消/中断未发生时才允许改试自由规划；`EXECUTION_UNCONFIRMED` 无论规划方式和取消状态都不得自动重发。`--cartesian-not-dispatched` 用一块比指间距宽的薄板让直线下降在 37% 处中止：执行器只改试一次自由规划，两条路径都不可达时空载退出，移除薄板后同一目标可完成。
 
 额外回归：`--class-alias` 检查方块/圆柱误分类的碰撞体替换，同时保留同帧仍出现、关联歧义及不互含中心的障碍；`--close-plan-failure` 检查闭爪命令未发送时空载恢复；`--close-execution-failure` 检查执行结果不确定时保留可能负载。`--grasp --reachable-candidate` 还检查可信斜放方块的开合轴修正。上述检查不替代带真值的物理回放。
 
@@ -105,7 +111,7 @@ python3 test/probes/check_planning_scene.py --grasp
 python3 test/probes/check_planning_scene.py --recovery
 ```
 
-探针默认使用独立 ROS 域 185，启动无窗口 MuJoCo 与 MoveIt。基础检查向感知话题发布合成物块，验证地面、标记板与物块碰撞盒、障碍加入和移除后的状态检测；`--grasp` 额外检查抓放期间附着及释放后的规划盒位置；`--recovery` 检查附着后取消、带载拒绝新抓放及显式释放。可用 `--ros-domain-id` 调整测试域、`--objects-topic` 测试自定义物体话题；若该域已发现其他节点，探针会退出。启动日志位于 `log/planning_scene/`。
+探针默认使用独立 ROS 域 185，启动无窗口 MuJoCo 与 MoveIt。基础检查向感知话题发布合成物块，验证地面、标记板与物块碰撞盒、障碍加入和移除后的状态检测；`--grasp` 额外检查抓放期间附着及释放后的规划盒位置；`--recovery` 检查附着后取消、带载拒绝新抓放与命名运动、手臂控制器停用时恢复路径不得当成成功、显式释放后命名运动恢复可用。可用 `--ros-domain-id` 调整测试域、`--objects-topic` 测试自定义物体话题；若该域已发现其他节点，探针会退出。启动日志位于 `log/planning_scene/`。
 
 这些检查使用合成视觉观测，验证的是 MoveIt 规划场景，不单独证明 MuJoCo 物理抓取成功；完整相机和物理效果需要另行观察。
 

@@ -33,10 +33,9 @@ pick_place_executor:
 
     approach_distance: 0.04      # 物块上方的预抓取距离，m；方向由抓取姿态的接近轴导出
 
-    # 抓取候选（可选）：只有 goal.grasp_pose 非空时才生效，否则全程沿用上面的固定向下参数。
-    # 参考点落在可见表面，沿接近轴内移后才作为夹持中心；Piper 指尖只超出夹持中心
-    # 3.8 mm（MJCF 网格实测），所以该值必须大于零，过大会把指尖压进支撑面。
-    candidate_depth_offset: 0.005
+    # 普通候选沿模型接近轴取包络内线段；可信直立方块沿修正后的竖直轴从顶面取深度。
+    candidate_depth_fraction: 0.60  # 从入面起算，不是全局 Z 偏移，也不是模型预测的 depth
+    candidate_depth_offset: 0.005  # 同候选回退入深，m；可信侧面时仍从同一顶面起算
     # 抓取坐标系（+x 开合轴）→ 工具坐标系（+y 开合轴）的绕 z 旋转；Piper 手指沿 link6 ±Y 滑动。
     # 此值只用于抓取坐标系到末端坐标系的标定，模型候选决定物体的抓取方向。
     candidate_roll_deg: -90.0

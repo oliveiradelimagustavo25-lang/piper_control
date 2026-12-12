@@ -24,7 +24,10 @@
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
+#include <shape_msgs/msg/solid_primitive.hpp>
 
+#include "my_robot_commander/grasp_alignment.hpp"
+#include "my_robot_commander/grasp_depth.hpp"
 #include "my_robot_commander/held_offset.hpp"
 #include "my_robot_commander/motion_controller.hpp"
 #include "my_robot_commander/pick_place_scene.hpp"
@@ -124,6 +127,7 @@ public:
     approach_ = parameter(node_, "approach_distance", 0.04);
     // 候选表面种子点 → 夹持中心的内移量：GraspNet 参考点落在物体表面，
     // 而 Piper 指尖仅超出夹持中心 3.8 mm，直接当夹持中心会停在表面上抓空。
+    candidate_depth_fraction_ = parameter(node_, "candidate_depth_fraction", 0.6);
     candidate_depth_offset_ = parameter(node_, "candidate_depth_offset", 0.005);
     // 抓取坐标系（+x 开合轴）→ 工具坐标系（+y 开合轴，Piper 手指沿 link6 ±Y 滑动）的绕自身 z 轴旋转。
     const double candidate_roll_deg = parameter(node_, "candidate_roll_deg", -90.0);
@@ -162,6 +166,9 @@ public:
       approach_ <= 0 || lift_ <= 0 || retreat_ <= 0 || clearance_ < 0)
     {
       throw std::invalid_argument("Invalid gripper configuration or approach/lift/retreat distances");
+    }
+    if (!(candidate_depth_fraction_ > 0.0 && candidate_depth_fraction_ < 1.0)) {
+      throw std::invalid_argument("candidate_depth_fraction must be between zero and one");
     }
     if (!std::isfinite(candidate_depth_offset_) || candidate_depth_offset_ < 0) {
       throw std::invalid_argument("candidate_depth_offset must be non-negative");
@@ -235,8 +242,13 @@ public:
         if (busy_.exchange(true)) {
           return rclcpp_action::GoalResponse::REJECT;
         }
-        if (goal->target.empty()) {
+        // 与抓放同一规则：带载时不能拿命名运动移开手臂，必须先走显式恢复。
+        // 拒绝分支必须归还 busy_，否则后续请求永久锁死。
+        const bool loaded = holding_ || scene_->holding();
+        if (goal->target.empty() || loaded) {
           busy_ = false;
+          RCLCPP_WARN(node_->get_logger(), "Rejected named target %s: %s", goal->target.c_str(),
+            loaded ? "object still held" : "empty target");
           return rclcpp_action::GoalResponse::REJECT;
         }
         return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
@@ -407,6 +419,8 @@ private:
 
   // 本次抓取的完整目标：姿态、夹持中心与闭合开口。
   // 候选存在时整条透传；候选缺失或本身不合法时退回固定向下，并在日志里留因。
+  static constexpr double kAdaptiveGripperClearance = 0.004;  // m, not scaled by object size
+
   struct GraspTarget
   {
     tf2::Quaternion rotation;
@@ -415,6 +429,23 @@ private:
     std::string source;
     std::optional<geometry_msgs::msg::PoseStamped> reference;
     size_t batch_rank = 0;
+    bool adaptive_depth = false;
+  };
+
+  struct CandidateDepth
+  {
+    enum class Source { MODEL_CHORD, TOP_FACE_FRACTION, TOP_FACE_CONFIGURED };
+    double axial;
+    Source source;
+
+    const char * name() const
+    {
+      switch (source) {
+        case Source::TOP_FACE_FRACTION: return "trusted_chord";
+        case Source::TOP_FACE_CONFIGURED: return "trusted_configured";
+        default: return "chord";
+      }
+    }
   };
 
   // 单个候选 → 可执行目标。不合格返回 nullopt 并写出原因；合格之前已做完滚转 IK 搜索。
@@ -422,7 +453,9 @@ private:
     const geometry_msgs::msg::PoseStamped & object, const tf2::Vector3 & displacement,
     const geometry_msgs::msg::Vector3 & dimensions,
     const moveit_msgs::msg::PlanningScene & placement_scene,
-    double height_limit, bool face_yaw_valid, std::string * reason)
+    double height_limit, bool face_yaw_valid, std::string * reason,
+    std::optional<CandidateDepth> depth = {},
+    const moveit_msgs::msg::PlanningScene * grasp_scene = nullptr)
   {
     GraspTarget target;
     target.closed_width = std::max(0.0, grasp_width_ - compression_);
@@ -451,10 +484,11 @@ private:
       if (offset > candidate_max_offset_) {
         throw std::runtime_error("candidate lies " + std::to_string(offset) + " m from object centre");
       }
-      // 参考点落在可见表面上，沿接近轴（手腕→指尖）前进后才是夹持中心；
-      // 方向写反会让夹持点停在表面上方，指尖悬空、抓空。
+      // 保留原模型参考点的高度筛选；可信顶面入深在选定竖直姿态后另算。
       const tf2::Vector3 center(object.pose.position.x, object.pose.position.y, object.pose.position.z);
-      auto chosen = candidate_centre_snap_ ? center + offset_ : point + approach * candidate_depth_offset_;
+      const double axial = depth && depth->source == CandidateDepth::Source::MODEL_CHORD ?
+        depth->axial : candidate_depth_offset_;
+      auto chosen = candidate_centre_snap_ ? center + offset_ : point + approach * axial;
       const double height_offset = std::abs(chosen.z() - center.z());
       if (height_offset > height_limit) {
         *reason = "TCP vertical offset " + std::to_string(height_offset * 1000.0) +
@@ -465,6 +499,7 @@ private:
       }
       auto tool = (grasp_frame * candidate_roll_).normalized();
       const bool face_refined = face_yaw_valid && !candidate_centre_snap_;
+      double transverse_shift = 0.0;
       if (face_refined) {
         // 对可信直立方块，模型开合轴选择一对侧面，不用模型上缘/侧棱的点作夹持点。
         tf2::Quaternion object_rotation;
@@ -475,7 +510,28 @@ private:
           std::abs(axis.x()) >= std::abs(axis.y()) ? tf2::Vector3(1, 0, 0) : tf2::Vector3(0, 1, 0));
         tool.setRPY(0, M_PI, std::atan2(face.y(), face.x()) - M_PI / 2.0);
         approach.setValue(0, 0, -1);
-        chosen = center + offset_;  // 复用已配置的传统深度，不另设统一尺寸/夹紧力。
+        if (depth) {
+          const auto z = my_robot_commander::graspHeightFromTop(dimensions.z, depth->axial);
+          if (!z) {
+            *reason = "trusted-face insertion outside object height";
+            return std::nullopt;
+          }
+          chosen = center + tf2::Vector3(0, 0, *z);
+        } else {
+          chosen = center + offset_;  // 无可靠顶面几何时保留原中心偏移。
+        }
+      } else if (!candidate_centre_snap_) {
+        const auto opening = tf2::quatRotate(tool, tf2::Vector3(0, 1, 0));
+        // 没有可信侧面时，只消除指面横向偏心；不沿开合轴或世界 Z 移动。
+        // 只在半个最小水平尺寸内修正，过远的候选不强行拉到中心。
+        const double max_shift = std::min(candidate_max_offset_, 0.5 * std::min(dimensions.x, dimensions.y));
+        const auto aligned = my_robot_commander::alignGraspTransverseXY(chosen, center, opening, max_shift);
+        if (!aligned) {
+          *reason = "no transverse alignment within object size bound";
+          return std::nullopt;
+        }
+        transverse_shift = (*aligned - chosen).length();
+        chosen = *aligned;
       }
       // 平行夹爪反向等效；90° 会改变接触方向，应作为不同的模型候选。
       for (const double degrees : {0.0, 180.0}) {
@@ -506,9 +562,23 @@ private:
           continue;
         }
         const double release_width = std::min(open_width_, std::max(width, grasp_width_) + release_margin_);
+        const auto closed = gripperJoints(closed_width);
+        const double gap = depth ? kAdaptiveGripperClearance : 0.0;
+        if (depth) {
+          const auto open = gripperJoints(open_width_);
+          if (!grasp_scene ||
+            motion_->canReleaseAt(toolPose(pre_pick, rotation, tool_to_tcp_, frame_), open, open,
+              *grasp_scene, gap) != Motion::ReleaseCheck::OK ||
+            motion_->canReleaseAt(toolPose(chosen, rotation, tool_to_tcp_, frame_), closed, open,
+              *grasp_scene, gap) != Motion::ReleaseCheck::OK)
+          {
+            *reason = "adaptive grasp-side geometry/clearance or IK check failed";
+            continue;
+          }
+        }
         const auto release = motion_->canReleaseAt(
           toolPose(chosen + displacement, rotation, tool_to_tcp_, frame_),
-          gripperJoints(closed_width), gripperJoints(release_width), placement_scene);
+          closed, gripperJoints(release_width), placement_scene, gap);
         if (release != Motion::ReleaseCheck::OK) {
           *reason = release == Motion::ReleaseCheck::BLOCKED ?
             "placement release space blocked" : "placement release IK unavailable";
@@ -518,12 +588,18 @@ private:
         target.point = chosen;
         // 候选只能要求更小开口：标称闭合宽度仍是上限，不把预测宽度当作真实物体宽度。
         target.closed_width = closed_width;
+        target.adaptive_depth = depth.has_value();
+        const bool centered = face_refined || candidate_centre_snap_;
         RCLCPP_INFO(node_->get_logger(),
           "Using grasp candidate: tcp (%.4f, %.4f, %.4f) approach (%.3f, %.3f, %.3f) "
-          "roll %.0f deg closed %.4f m reference-to-TCP %.2f mm square side refinement=%s",
+          "roll %.0f deg closed %.4f m reference-to-TCP %.2f mm square side refinement=%s "
+          "transverse correction=%.2f mm depth_source=%s fraction=%.2f axial_mm=%.2f",
           target.point.x(), target.point.y(), target.point.z(),
           approach.x(), approach.y(), approach.z(), degrees, target.closed_width,
-          (chosen - point).length() * 1000.0, face_refined ? "yes" : "no");
+          (chosen - point).length() * 1000.0, face_refined ? "yes" : "no", 1000.0 * transverse_shift,
+          depth ? depth->name() : (centered ? "center" : "configured"),
+          depth && depth->source != CandidateDepth::Source::TOP_FACE_CONFIGURED ?
+          candidate_depth_fraction_ : 0.0, 1000.0 * (depth ? depth->axial : (centered ? 0.0 : axial)));
         return target;
       }
       return std::nullopt;
@@ -583,9 +659,63 @@ private:
     // 已知为直立方块时用标称高度。姿态未知时用外接球的半径作为保守高度上限。
     const double height_limit = 0.5 * (goal.face_yaw_valid ? d.z : std::hypot(d.x, d.y, d.z)) +
       candidate_height_margin_;
+    const auto & world = placement_scene.world.collision_objects;
+    const auto shape = std::find_if(world.begin(), world.end(),
+      [&](const auto & o) {return o.id == goal.object_id;});
+    using Primitive = shape_msgs::msg::SolidPrimitive;
+    const bool depth_geometry_ready = !ranked.empty() && !candidate_centre_snap_ &&
+      !placement_scene.is_diff && !placement_scene.robot_state.is_diff &&
+      shape != world.end() && shape->primitives.size() == 1 &&
+      std::any_of(world.begin(), world.end(), [](const auto & o) {
+        return o.id.rfind("environment/", 0) == 0;
+      }) && tf2::quatRotate(object_rotation, tf2::Vector3(0, 0, 1)).z() > 0.99999 &&
+      std::isfinite(d.x) && std::isfinite(d.y);
+    const bool is_box = depth_geometry_ready && shape->primitives.front().type == Primitive::BOX;
+    const bool trusted_face = goal.face_yaw_valid && is_box && std::isfinite(d.z) && d.z > 0;
+    const bool use_chord = depth_geometry_ready && !goal.face_yaw_valid &&
+      (is_box || shape->primitives.front().type == Primitive::CYLINDER);
+    moveit_msgs::msg::PlanningScene grasp_scene;
+    if (use_chord || trusted_face) {grasp_scene = scene_->placementScene(placement_scene, object);}
+    using Source = CandidateDepth::Source;
     for (const auto & item : ranked) {
-      auto accepted = candidateTarget(item.candidate, object, displacement,
-        goal.object_dimensions, placement_scene, height_limit, goal.face_yaw_valid, &reason);
+      std::optional<GraspTarget> accepted;
+      if (trusted_face) {
+        // 竖直居中时，沿接近轴的有效线段就是物体高度。两种深度均检查 4 mm 净空。
+        for (const auto & depth : {CandidateDepth{candidate_depth_fraction_ * d.z, Source::TOP_FACE_FRACTION},
+            CandidateDepth{candidate_depth_offset_, Source::TOP_FACE_CONFIGURED}})
+        {
+          accepted = candidateTarget(item.candidate, object, displacement, d, placement_scene,
+            height_limit, goal.face_yaw_valid, &reason, depth, &grasp_scene);
+          if (accepted) {break;}
+          RCLCPP_INFO(node_->get_logger(), "Grasp %s rank=%zu %s %.2f mm rejected: %s",
+            goal.object_id.c_str(), item.index + 1, depth.name(), 1000.0 * depth.axial, reason.c_str());
+        }
+      } else if (use_chord) {
+        const auto & p = item.candidate.tcp_pose.pose;
+        const auto & c = object.pose.position;
+        tf2::Quaternion q;
+        tf2::fromMsg(p.orientation, q);
+        const auto axis = tf2::quatRotate(q, tf2::Vector3(0, 0, 1));
+        const auto depth = my_robot_commander::graspDepthAlongChord(
+          {p.position.x - c.x, p.position.y - c.y, p.position.z - c.z},
+          {axis.x(), axis.y(), axis.z()}, 0.5 * std::min(d.x, d.y), 0.5 * d.z,
+          candidate_depth_fraction_);
+        if (depth) {
+          accepted = candidateTarget(item.candidate, object, displacement, d, placement_scene,
+            height_limit, goal.face_yaw_valid, &reason,
+            CandidateDepth{*depth, Source::MODEL_CHORD}, &grasp_scene);
+        } else {
+          reason = "no forward chord with a near-surface seed";
+        }
+        if (!accepted) {
+          RCLCPP_INFO(node_->get_logger(), "Grasp %s rank=%zu adaptive depth fallback: %s",
+            goal.object_id.c_str(), item.index + 1, reason.c_str());
+        }
+      }
+      if (!accepted && !trusted_face) {
+        accepted = candidateTarget(item.candidate, object, displacement, d,
+          placement_scene, height_limit, goal.face_yaw_valid, &reason);
+      }
       if (accepted) {
         accepted->reference = item.candidate.tcp_pose;
         accepted->batch_rank = item.index + 1;
@@ -712,13 +842,34 @@ private:
         throw std::runtime_error(name + " failed");
       }
     };
+    // 只有确定未下发才改用自由规划；执行未确认时机械臂可能已离开原姿态，重发会掩盖失败。
+    const auto moveResult = [&](const tf2::Vector3 & tcp, const tf2::Quaternion & rotation,
+        bool cartesian) {
+        return motion_->moveToPoseResult(toolPose(tcp, rotation, tool_to_tcp_, frame_), cartesian);
+      };
     const auto move = [&](const tf2::Vector3 & tcp, const tf2::Quaternion & rotation, bool cartesian) {
-      const auto pose = toolPose(tcp, rotation, tool_to_tcp_, frame_);
-      if (!cartesian) {return motion_->moveToPose(pose, false);}
-      if (motion_->moveToPose(pose, true)) {return true;}
+      using Followup = my_robot_commander::MotionFollowup;
+      const auto result = moveResult(tcp, rotation, cartesian);
+      switch (my_robot_commander::motionFollowup(result, cartesian, interrupted(handle))) {
+        case Followup::DONE: return true;
+        case Followup::FAILED: return false;
+        case Followup::UNCONFIRMED:
+          throw std::runtime_error("Motion execution unconfirmed; arm state unknown and not retried");
+        case Followup::RETRY_FREE_PLANNING: break;
+      }
       // 斜姿态下直线插值容易中途碰撞；退到自由规划重试一次，并留下归因。
-      RCLCPP_WARN(node_->get_logger(), "Cartesian motion failed; retrying with free planning");
-      return motion_->moveToPose(pose, false);
+      RCLCPP_WARN(node_->get_logger(), "Cartesian motion was not dispatched; retrying with free planning");
+      switch (my_robot_commander::motionFollowup(
+          moveResult(tcp, rotation, false), false, interrupted(handle)))
+      {
+        case Followup::DONE: return true;
+        case Followup::FAILED: return false;
+        case Followup::UNCONFIRMED:
+        case Followup::RETRY_FREE_PLANNING:  // 自由规划不再换规划方式。
+          break;
+      }
+      throw std::runtime_error(
+        "Free-planning retry execution unconfirmed; arm state unknown and not retried");
     };
     const auto grip = [&](double width) {
       const bool moved = motion_->moveGripperToJoints(gripperJoints(width));
@@ -816,8 +967,9 @@ private:
         throw std::runtime_error("Pre-grasp placement IK failed; choose another position before picking");
       }
       precheck = Action::Result::PRECHECK_PLACE_IK;
+      const double depth_clearance = grasp.adaptive_depth ? kAdaptiveGripperClearance : 0.0;
       const auto release = motion_->canReleaseAt(put_tool, gripperJoints(closed_width),
-        gripperJoints(release_width), scene_->placementScene(placed_object));
+        gripperJoints(release_width), scene_->placementScene(placed_object), depth_clearance);
       if (release != Motion::ReleaseCheck::OK) {
         if (release == Motion::ReleaseCheck::BLOCKED) {
           precheck = Action::Result::PRECHECK_RELEASE_SPACE;
@@ -840,7 +992,15 @@ private:
         // a close command was actually submitted. A planning rejection cannot create a load.
         const auto closed = motion_->commandGripper(gripperJoints(closed_width));
         if (closed == Motion::MotionResult::NOT_EXECUTED) {
-          const bool retreated = !interrupted(handle) && move(pre_pick, grasp.rotation, true);
+          // 撤离本身也是运动：未下发可换规划方式，已下发但未确认时只报告，不得再发一条。
+          bool retreated = false;
+          if (!interrupted(handle)) {
+            try {
+              retreated = move(pre_pick, grasp.rotation, true);
+            } catch (const std::exception & error) {
+              RCLCPP_ERROR(node_->get_logger(), "Unload retreat: %s", error.what());
+            }
+          }
           throw std::runtime_error(retreated ? "Close gripper planning failed; retreated unloaded" :
             "Close gripper planning failed; no close command sent and retreat not confirmed");
         }
@@ -859,9 +1019,8 @@ private:
       step("Withdraw from grasp", [&]() { return move(cleared, grasp.rotation, true); });
       step("Lift object", [&]() { return move(lifted, grasp.rotation, false); });
 
-      // Consume observations acquired during the lift, before transport can move the payload
-      // out of view. Never add a carrying pause to wait for another camera frame. Never hold the load waiting
-      // for the next camera frame, and never infer seating or pitch from a measured centre.
+      // Use the cached lift observations before the payload leaves view. Do not wait for
+      // new frames or infer seating or pitch from the reported object centre.
       std::vector<my_robot_interface::msg::DetectedObjectArray::ConstSharedPtr> history;
       {
         std::lock_guard<std::mutex> lock(observations_mutex_);
@@ -884,7 +1043,8 @@ private:
           tf2::Transform base_to_tool;
           tf2::fromMsg(tf_buffer_.lookupTransform(frame_, tool_frame_,
             rclcpp::Time(observation->header.stamp)).transform, base_to_tool);
-          std::vector<tf2::Vector3> eligible;
+          const double tcp_rise = (base_to_tool * tool_to_tcp_).z() - pick.z();
+          std::vector<my_robot_commander::HeldOffsetSample> eligible;
           for (const auto & item : observation->objects) {
             if (item.class_id != goal->class_id || item.tracking_uncertain) {continue;}
             const tf2::Vector3 size(item.dimensions.x, item.dimensions.y, item.dimensions.z);
@@ -894,35 +1054,64 @@ private:
               std::abs(size.x() - dimensions.x) + std::abs(size.y() - dimensions.y) +
               std::abs(size.z() - dimensions.z) > 0.01) {continue;}
             const auto local = my_robot_commander::heldOffsetInTool(base_to_tool, tool_to_tcp_, centre);
-            if ((local - expected_local).length() <= gate) {eligible.push_back(local);}
+            if ((local - expected_local).length() <= gate) {
+              eligible.push_back({stamp, local, centre.z() - object.pose.position.z, tcp_rise});
+            }
           }
-          if (eligible.size() == 1) {samples.push_back({stamp, eligible.front()});}
+          if (eligible.size() == 1) {samples.push_back(eligible.front());}
           else if (eligible.size() > 1) {++ambiguous;}
         } catch (const tf2::TransformException &) {++unavailable_tf;}
       }
+      const double measurement_tolerance = 0.1 * std::min({dimensions.x, dimensions.y, dimensions.z});
       const auto measured = my_robot_commander::stableHeldOffset(samples, now, carrying_since,
-        0.5, 0.1 * std::min({dimensions.x, dimensions.y, dimensions.z}), expected_local, gate);
+        0.5, measurement_tolerance, expected_local, gate);
+      using LiftEvidence = my_robot_commander::HeldLiftEvidence;
+      // Stable offsets at a stopped wrist do not prove the object followed the lift.
+      const double min_rise = 0.5 * std::min(dimensions.z, lifted.z() - pick.z());
+      const auto lift_evidence = measured ? my_robot_commander::heldLiftEvidence(
+        *measured, min_rise, measurement_tolerance) : LiftEvidence::UNKNOWN;
+      const bool lift_confirmed = lift_evidence == LiftEvidence::LIFTED;
+      const char * lift_status = lift_confirmed ? "lifted" :
+        (lift_evidence == LiftEvidence::AT_SOURCE_HEIGHT ? "at_source_height" : "unknown");
       bool adjusted = false;
-      if (measured && !interrupted(handle)) {
+      const char * correction_status = !measured ? "no_stable_measurement" :
+        (lift_confirmed ? "interrupted" : "lift_unconfirmed");
+      if (measured && lift_confirmed && !interrupted(handle)) {
         const auto corrected = my_robot_commander::correctedPlacementXY(put, grasp.rotation,
-          *measured, original_offset, std::min(radius, candidate_max_offset_));
-        if (corrected && motion_->canReleaseAt(toolPose(*corrected, grasp.rotation, tool_to_tcp_, frame_),
-            gripperJoints(closed_width), gripperJoints(release_width),
-            scene_->placementScene(placed_object)) == Motion::ReleaseCheck::OK)
-        {
-          put = *corrected;
-          pre_put = withdraw(put, retreat_);
-          pre_place = tf2::Vector3(pre_put.x(), pre_put.y(), safe_z);
-          recovery_ = RecoveryTarget{put, pre_place, release_width, grasp.rotation};
-          adjusted = true;
+          measured->latest.offset, original_offset, std::min(radius, candidate_max_offset_));
+        correction_status = "offset_out_of_bounds";
+        if (corrected) {
+          const auto corrected_pre_put = withdraw(*corrected, retreat_);
+          const tf2::Vector3 corrected_pre_place(corrected_pre_put.x(), corrected_pre_put.y(), safe_z);
+          auto carrying = scene_->carryingScene();
+          if (!carrying) {
+            correction_status = "carrying_scene_unavailable";
+          } else if (!motion_->canReachPoseInScene(
+              toolPose(corrected_pre_place, grasp.rotation, tool_to_tcp_, frame_), *carrying))
+          {
+            correction_status = "carrying_transfer_ik_unconfirmed";
+          } else if (motion_->canReleaseAt(toolPose(*corrected, grasp.rotation, tool_to_tcp_, frame_),
+              gripperJoints(closed_width), gripperJoints(release_width),
+              scene_->placementScene(std::move(*carrying), placed_object),
+              depth_clearance) != Motion::ReleaseCheck::OK)
+          {
+            correction_status = "release_unconfirmed";
+          } else {
+            put = *corrected;
+            pre_put = corrected_pre_put;
+            pre_place = corrected_pre_place;
+            recovery_ = RecoveryTarget{put, pre_place, release_width, grasp.rotation};
+            adjusted = true;
+            correction_status = "applied";
+          }
         }
       }
       RCLCPP_INFO(node_->get_logger(),
         "Cached held offset: samples=%zu stable=%d applied=%d ambiguous=%zu tf_missing=%zu "
-        "world_xy_correction_mm=(%.2f, %.2f) z_unchanged=true",
+        "world_xy_correction_mm=(%.2f, %.2f) z_unchanged=true status=%s lift=%s",
         samples.size(), static_cast<int>(measured.has_value()), static_cast<int>(adjusted),
         ambiguous, unavailable_tf, (grasp.point.x() + displacement.x() - put.x()) * 1000.0,
-        (grasp.point.y() + displacement.y() - put.y()) * 1000.0);
+        (grasp.point.y() + displacement.y() - put.y()) * 1000.0, correction_status, lift_status);
       step("Transfer object", [&]() { return move(pre_place, grasp.rotation, false); });
 
       stage(Action::Feedback::PLACING, "Lowering, releasing and retreating");
@@ -1000,7 +1189,7 @@ private:
   tf2::Vector3 tool_to_tcp_, offset_;
   tf2::Quaternion tool_rotation_;
   tf2::Quaternion candidate_roll_;
-  double candidate_depth_offset_;
+  double candidate_depth_fraction_, candidate_depth_offset_;
   double candidate_width_limit_;
   double candidate_max_tilt_deg_;
   double candidate_max_offset_;

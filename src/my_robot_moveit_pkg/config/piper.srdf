@@ -41,11 +41,11 @@
     </group_state>
     <group_state name="pose_1" group="arm">
         <joint name="joint1" value="0"/>
-        <joint name="joint2" value="1.3006"/>
-        <joint name="joint3" value="-0.6496"/>
-        <joint name="joint4" value="0.0103"/>
-        <joint name="joint5" value="0.7436"/>
-        <joint name="joint6" value="0"/>
+        <joint name="joint2" value="1.23889"/>
+        <joint name="joint3" value="-0.77196"/>
+        <joint name="joint4" value="0.00871"/>
+        <joint name="joint5" value="0.92766"/>
+        <joint name="joint6" value="0.00236"/>
     </group_state>
     <group_state name="pose_2" group="arm">
         <joint name="joint1" value="0"/>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and run the production held-offset arithmetic tests; no ROS graph or simulation."""
+"""Test production grasp depth, alignment and held-offset arithmetic without a ROS graph."""
 from pathlib import Path
 import shutil
 import subprocess

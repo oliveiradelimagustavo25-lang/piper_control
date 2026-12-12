@@ -13,7 +13,40 @@ struct HeldOffsetSample
 {
   double stamp;
   tf2::Vector3 offset;  // TCP -> object centre, expressed in the tool frame.
+  double object_rise = 0.0;
+  double tcp_rise = 0.0;  // Both rises are in base-frame Z, relative to the original pick.
 };
+
+struct StableHeldOffset
+{
+  HeldOffsetSample previous;
+  HeldOffsetSample latest;
+};
+
+enum class HeldLiftEvidence { UNKNOWN, LIFTED, AT_SOURCE_HEIGHT };
+
+inline HeldLiftEvidence heldLiftEvidence(
+  const StableHeldOffset & estimate, double min_rise, double height_tolerance)
+{
+  if (!std::isfinite(min_rise) || !std::isfinite(height_tolerance) ||
+    height_tolerance < 0 || min_rise <= height_tolerance)
+  {
+    return HeldLiftEvidence::UNKNOWN;
+  }
+  bool lifted = true, at_source_height = true;
+  for (const auto * sample : {&estimate.previous, &estimate.latest}) {
+    if (!std::isfinite(sample->tcp_rise) || !std::isfinite(sample->object_rise) ||
+      sample->tcp_rise < min_rise)
+    {
+      return HeldLiftEvidence::UNKNOWN;
+    }
+    lifted &= sample->object_rise >= min_rise &&
+      std::abs(sample->object_rise - sample->tcp_rise) <= min_rise;
+    at_source_height &= std::abs(sample->object_rise) <= height_tolerance;
+  }
+  if (lifted) {return HeldLiftEvidence::LIFTED;}
+  return at_source_height ? HeldLiftEvidence::AT_SOURCE_HEIGHT : HeldLiftEvidence::UNKNOWN;
+}
 
 inline bool finiteOffset(const tf2::Vector3 & value)
 {
@@ -31,7 +64,7 @@ inline tf2::Vector3 heldOffsetInTool(
 // Require a fresh latest sample; allow the preceding sample twice that age only as a
 // consistency check, never as the applied estimate. Moving-camera observations are comparable
 // only after transforming each centre into the tool frame at its own acquisition stamp.
-inline std::optional<tf2::Vector3> stableHeldOffset(
+inline std::optional<StableHeldOffset> stableHeldOffset(
   const std::vector<HeldOffsetSample> & samples, double now, double carrying_since,
   double max_age, double max_spread, const tf2::Vector3 & expected, double gate)
 {
@@ -60,7 +93,7 @@ inline std::optional<tf2::Vector3> stableHeldOffset(
   {
     return std::nullopt;
   }
-  return latest->offset;
+  return StableHeldOffset{*previous, *latest};
 }
 
 inline std::optional<tf2::Vector3> correctedPlacementXY(

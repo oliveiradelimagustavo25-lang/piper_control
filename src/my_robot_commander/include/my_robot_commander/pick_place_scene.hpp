@@ -1,8 +1,10 @@
 #ifndef MY_ROBOT_COMMANDER__PICK_PLACE_SCENE_HPP_
 #define MY_ROBOT_COMMANDER__PICK_PLACE_SCENE_HPP_
 
+#include <chrono>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -40,6 +42,9 @@ public:
     const geometry_msgs::msg::Vector3 & dimensions, uint16_t class_id = 0);
   moveit_msgs::msg::PlanningScene placementScene(
     const geometry_msgs::msg::PoseStamped & object_pose);
+  moveit_msgs::msg::PlanningScene placementScene(
+    moveit_msgs::msg::PlanningScene scene, const geometry_msgs::msg::PoseStamped & object_pose) const;
+  std::optional<moveit_msgs::msg::PlanningScene> carryingScene();
   void attach();
   void release();
   void restoreTouch();
@@ -50,7 +55,8 @@ private:
     const std::string & id, const geometry_msgs::msg::PoseStamped & pose,
     const geometry_msgs::msg::Vector3 & dimensions, uint16_t class_id) const;
   std::vector<my_robot_perception::ObjectClass> classes_;
-  moveit_msgs::msg::PlanningScene snapshot(uint32_t components);
+  moveit_msgs::msg::PlanningScene snapshot(uint32_t components,
+    std::chrono::milliseconds timeout = std::chrono::seconds(5));
   moveit_msgs::msg::AllowedCollisionMatrix collisionMatrix();
   void apply(const moveit_msgs::msg::PlanningScene & scene);
   rclcpp::Node::SharedPtr node_;
